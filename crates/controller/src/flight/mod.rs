@@ -270,8 +270,9 @@ impl FlightSqlService for SqlService {
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         let caller = Caller::of(&request);
-        let plan = self.prepared(&query.prepared_statement_handle, caller.session)?;
-        self.check_read_plan(&plan, &caller).await?;
+        let plan = self
+            .prepared_query(&query.prepared_statement_handle, &caller)
+            .await?;
         if matches!(plan, handles::ResultPlan::ShowUsers) {
             self.plan_user_admin(user_admin::Command::Show, &caller)
                 .await?;

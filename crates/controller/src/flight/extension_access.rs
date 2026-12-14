@@ -15,6 +15,12 @@ pub(super) struct ReadAdmission {
     files: Option<FileAdmission>,
 }
 
+impl ReadAdmission {
+    pub(super) fn files(&self) -> Option<&FileAdmission> {
+        self.files.as_ref()
+    }
+}
+
 impl SqlService {
     pub(super) async fn extension_sources(
         &self,

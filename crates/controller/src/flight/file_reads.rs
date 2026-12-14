@@ -15,7 +15,7 @@ use datafusion::{
         },
     },
 };
-use query_runtime::{FileFormat, FileScan, StorageObject};
+use query_runtime::{FileFormat, FileScan, FileScanAdmission, StorageObject};
 use tonic::Status;
 use uuid::Uuid;
 
@@ -30,9 +30,18 @@ pub(crate) const PARQUET: &str = "read_parquet";
 pub(crate) const CSV: &str = "read_csv";
 
 #[derive(Clone)]
-pub(super) struct FileAdmission {
-    scope: Uuid,
-    objects: Vec<StorageObject>,
+pub(super) struct FileAdmission(Vec<FileScan>);
+
+impl FileAdmission {
+    pub(super) async fn begin(
+        &self,
+        resolver: &dyn FileScanAdmission,
+    ) -> Result<Box<dyn Send>, Status> {
+        resolver
+            .admit(&self.0)
+            .await
+            .map_err(|_| Status::unavailable("Cannot admit exact-file execution"))
+    }
 }
 
 impl SqlService {
@@ -74,6 +83,10 @@ impl SqlService {
         .map_err(|_| Status::deadline_exceeded("Storage grant administration timed out"))?
     }
 
+    pub(super) fn file_scan_admission(&self) -> Option<&dyn FileScanAdmission> {
+        self.app.extensions.file_reads()?.execution_admission()
+    }
+
     pub(super) async fn register_file_reads(
         &self,
         ctx: &SessionContext,
@@ -94,6 +107,7 @@ impl SqlService {
         let scope = self.authorize_file_reads(caller, &objects).await?;
 
         tokio::time::timeout(self.app.execution_timeout, async {
+            let mut scans = Vec::with_capacity(requested.len());
             let mut csv = AdmittedFiles::default();
             let mut parquet = AdmittedFiles::default();
             for (format, object) in requested {
@@ -106,6 +120,7 @@ impl SqlService {
                     .table(ctx, format, resolver.clone())
                     .await
                     .map_err(|_| Status::unavailable("Cannot open admitted file for reading"))?;
+                scans.push(scan);
                 providers.0.insert(object, provider);
             }
             if !csv.0.is_empty() {
@@ -114,11 +129,10 @@ impl SqlService {
             if !parquet.0.is_empty() {
                 ctx.register_udtf(PARQUET, Arc::new(parquet));
             }
-            Ok::<_, Status>(())
+            Ok(Some(FileAdmission(scans)))
         })
         .await
-        .map_err(|_| Status::deadline_exceeded("File schema discovery timed out"))??;
-        Ok(Some(FileAdmission { scope, objects }))
+        .map_err(|_| Status::deadline_exceeded("File schema discovery timed out"))?
     }
 
     async fn authorize_file_reads(
@@ -173,7 +187,13 @@ impl SqlService {
         } else {
             caller
         };
-        if self.authorize_file_reads(caller, &admitted.objects).await? != admitted.scope {
+        let objects: Vec<_> = admitted
+            .0
+            .iter()
+            .map(|scan| scan.object().clone())
+            .collect();
+        let scope = self.authorize_file_reads(caller, &objects).await?;
+        if admitted.0.iter().any(|scan| scan.scope() != scope) {
             return Err(denied());
         }
         Ok(())

@@ -11,14 +11,18 @@ pub use ballista_executor::{
 };
 pub use ballista_scheduler::config::{Config as SchedulerArgs, SchedulerConfig};
 pub use extensions::{ConnectorCodec, ExecutionExtensions};
-pub use file_scan::{with_file_scans, FileFormat, FileScan, FileScanResolver, S3FileStore};
-pub use stock_files::{stock_execution_from_env, stock_file_reads_from_env};
-pub use storage_path::{InvalidStoragePath, StorageObject, StoragePrefix};
-pub use lance::{MaintenanceKind, ScanStorage, ScanStorageResolver};
+pub use file_scan::{
+    with_file_scans, FileFormat, FileScan, FileScanAdmission, FileScanResolver, S3FileStore,
+};
+pub use lance::{
+    MaintenanceKind, ScanOperation, ScanScopeEncoder, ScanStorage, ScanStorageResolver,
+};
 pub use rusty_lake_embedding::{
     provider::{EmbeddingProfile, EmbeddingProvider},
     EmbeddingRuntime,
 };
+pub use stock_files::{stock_execution_from_env, stock_file_reads_from_env};
+pub use storage_path::{InvalidStoragePath, StorageObject, StoragePrefix};
 
 use std::sync::Arc;
 

@@ -35,6 +35,18 @@ pub struct FileScan {
 #[async_trait]
 pub trait FileScanResolver: Send + Sync + 'static {
     async fn resolve(&self, scan: &FileScan) -> anyhow::Result<Arc<dyn ObjectStore>>;
+
+    /// Optional host policy for distributed execution, separate from local schema discovery.
+    fn execution_admission(&self) -> Option<&dyn FileScanAdmission> {
+        None
+    }
+}
+
+/// Activate fresh exact-file scan IDs only after the query service's final policy check.
+#[async_trait]
+pub trait FileScanAdmission: Send + Sync {
+    /// The query service holds the returned guard until execution ends or is dropped.
+    async fn admit(&self, scans: &[FileScan]) -> anyhow::Result<Box<dyn Send>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,6 +66,12 @@ impl FileScan {
 
     pub fn scope(&self) -> Uuid {
         self.scope
+    }
+
+    /// Identity of this individual scan, preserved across the distributed wire plan.
+    /// It is a correlation key, not a credential or proof of authorization.
+    pub fn id(&self) -> Uuid {
+        self.id
     }
 
     pub fn object(&self) -> &StorageObject {

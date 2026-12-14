@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use ballista_core::serde::BallistaLogicalExtensionCodec;
 use datafusion::{
@@ -10,14 +10,99 @@ use datafusion::{
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 
 use super::{
-    bind_fts, decode, encode, encode_vector, fts_payload_tag, fts_tag, vector_payload, FTS_MAGIC,
-    GUARDED_APPEND_MAGIC, GUARDED_DELETE_MAGIC, MAGIC, SCOPED_MAGIC,
+    bind_fts, decode, encode, encode_vector_with_scope, fts_payload_tag, fts_tag, vector_payload,
+    ScanOperation, ScanScopeEncoder, FTS_MAGIC, GUARDED_APPEND_MAGIC, GUARDED_DELETE_MAGIC, MAGIC,
+    SCOPED_MAGIC,
 };
-use crate::{invalid, mutation::ScopedDelete, LanceTable, Snapshot};
+use crate::{
+    invalid, mutation::ScopedDelete, storage::validate_scan_scope, LanceTable, Snapshot, WriteKind,
+};
 
-#[derive(Debug, Default)]
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
 pub(super) struct LogicalCodec {
     fallback: BallistaLogicalExtensionCodec,
+    encode_scope: Option<Arc<ScanScopeEncoder>>,
+}
+
+impl fmt::Debug for LogicalCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanceLogicalCodec").finish_non_exhaustive()
+    }
+}
+
+impl LogicalCodec {
+    pub(super) fn with_scope_encoder(encode_scope: Arc<ScanScopeEncoder>) -> Self {
+        Self {
+            encode_scope: Some(encode_scope),
+            ..Self::default()
+        }
+    }
+
+    fn wire_scope<'a>(
+        &self,
+        scope: Option<&'a str>,
+        uri: &str,
+        operation: ScanOperation,
+    ) -> Result<Option<Cow<'a, str>>> {
+        Ok(match (scope, &self.encode_scope) {
+            (Some(scope), Some(encode_scope)) => {
+                let mapped = encode_scope(scope, uri, operation)?;
+                validate_scan_scope(&mapped)?;
+                Some(Cow::Owned(mapped))
+            }
+            (scope, _) => scope.map(Cow::Borrowed),
+        })
+    }
+
+    fn encode_vector(&self, table: &crate::VectorTable, buf: &mut Vec<u8>) -> Result<()> {
+        let scope = self.wire_scope(
+            table.scan_scope.as_deref(),
+            &table.snapshot.uri,
+            ScanOperation::Read,
+        )?;
+        encode_vector_with_scope(table, table, scope.as_deref(), buf)
+    }
+
+    fn encode_fts(&self, table: &crate::FtsTable, buf: &mut Vec<u8>) -> Result<()> {
+        let tag = fts_tag(table)?;
+        let operation = if let crate::fts::Operation::MaintenanceScoped(action) = &table.operation {
+            ScanOperation::TableMaintenance(action.kind())
+        } else if table.is_write() {
+            ScanOperation::Write(table.scoped_index_kind().unwrap_or(WriteKind::Index))
+        } else {
+            ScanOperation::Read
+        };
+        match self.wire_scope(table.scan_scope.as_deref(), &table.snapshot.uri, operation)? {
+            Some(scope) => encode(tag, &(table, scope), buf),
+            None => encode(tag, table, buf),
+        }
+    }
+
+    fn encode_table(&self, table: &LanceTable, buf: &mut Vec<u8>) -> Result<()> {
+        table.snapshot.validate_scope(table.scan_scope.as_deref())?;
+        let operation = if table.scoped_delete.is_some() {
+            ScanOperation::Write(WriteKind::ScopedDelete)
+        } else if table.snapshot.append_creation.is_some() {
+            ScanOperation::Write(WriteKind::Dml)
+        } else {
+            ScanOperation::Read
+        };
+        let scope = self.wire_scope(table.scan_scope.as_deref(), &table.snapshot.uri, operation)?;
+        if let Some(delete) = &table.scoped_delete {
+            delete.validate(&table.snapshot)?;
+            let scope = scope.ok_or_else(|| invalid("Guarded DELETE requires scoped storage"))?;
+            return encode(GUARDED_DELETE_MAGIC, &(&table.snapshot, scope, delete), buf);
+        }
+        match (scope, &table.snapshot.append_creation) {
+            (Some(scope), Some(_)) => encode(GUARDED_APPEND_MAGIC, &(&table.snapshot, scope), buf),
+            (Some(scope), None) => encode(SCOPED_MAGIC, &(&table.snapshot, scope), buf),
+            (None, None) => encode(MAGIC, &table.snapshot, buf),
+            (None, Some(_)) => Err(invalid("Guarded append requires scoped storage")),
+        }
+    }
 }
 
 impl LogicalExtensionCodec for LogicalCodec {
@@ -131,22 +216,22 @@ impl LogicalExtensionCodec for LogicalCodec {
     ) -> Result<()> {
         if let Some(provider) = node.downcast_ref::<crate::LanceProvider>() {
             if let Some(table) = provider.as_vector() {
-                return encode_vector(table, table, buf);
+                return self.encode_vector(table, buf);
             }
             if let Some(table) = provider.as_fts() {
-                return encode_fts(table, buf);
+                return self.encode_fts(table, buf);
             }
             let table = provider
                 .as_table()
                 .ok_or_else(|| invalid("Unknown Lance provider mode"))?;
-            return encode_table(table, buf);
+            return self.encode_table(table, buf);
         }
         if let Some(table) = node.downcast_ref::<crate::VectorTable>() {
-            encode_vector(table, table, buf)
+            self.encode_vector(table, buf)
         } else if let Some(table) = node.downcast_ref::<crate::fts::FtsTable>() {
-            encode_fts(table, buf)
+            self.encode_fts(table, buf)
         } else if let Some(table) = node.downcast_ref::<LanceTable>() {
-            encode_table(table, buf)
+            self.encode_table(table, buf)
         } else {
             self.fallback
                 .try_encode_table_provider(table_ref, node, buf)
@@ -165,31 +250,5 @@ impl LogicalExtensionCodec for LogicalCodec {
         node: Arc<dyn datafusion::datasource::file_format::FileFormatFactory>,
     ) -> Result<()> {
         self.fallback.try_encode_file_format(buf, node)
-    }
-}
-
-fn encode_fts(table: &crate::FtsTable, buf: &mut Vec<u8>) -> Result<()> {
-    let tag = fts_tag(table)?;
-    match &table.scan_scope {
-        Some(scope) => encode(tag, &(table, scope), buf),
-        None => encode(tag, table, buf),
-    }
-}
-
-fn encode_table(table: &LanceTable, buf: &mut Vec<u8>) -> Result<()> {
-    table.snapshot.validate_scope(table.scan_scope.as_deref())?;
-    if let Some(delete) = &table.scoped_delete {
-        delete.validate(&table.snapshot)?;
-        let scope = table
-            .scan_scope
-            .as_ref()
-            .ok_or_else(|| invalid("Guarded DELETE requires scoped storage"))?;
-        return encode(GUARDED_DELETE_MAGIC, &(&table.snapshot, scope, delete), buf);
-    }
-    match (&table.scan_scope, &table.snapshot.append_creation) {
-        (Some(scope), Some(_)) => encode(GUARDED_APPEND_MAGIC, &(&table.snapshot, scope), buf),
-        (Some(scope), None) => encode(SCOPED_MAGIC, &(&table.snapshot, scope), buf),
-        (None, None) => encode(MAGIC, &table.snapshot, buf),
-        (None, Some(_)) => Err(invalid("Guarded append requires scoped storage")),
     }
 }

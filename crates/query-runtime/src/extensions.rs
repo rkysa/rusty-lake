@@ -64,6 +64,7 @@ pub struct ExecutionExtensions {
     codecs: BTreeMap<String, Arc<dyn ConnectorCodec>>,
     stores: BTreeMap<String, (ObjectStoreUrl, StoreFactory)>,
     scan_storage: Option<Arc<dyn crate::ScanStorageResolver>>,
+    scan_scope_encoder: Option<Arc<crate::ScanScopeEncoder>>,
 }
 
 impl fmt::Debug for ExecutionExtensions {
@@ -201,14 +202,24 @@ impl ExecutionExtensions {
         self
     }
 
+    /// Map already authorized Lance provider scopes to downstream lookup keys.
+    /// Install only where authorized logical plans are submitted, not on compute.
+    pub fn with_scan_scope_encoder(mut self, encoder: Arc<crate::ScanScopeEncoder>) -> Self {
+        self.scan_scope_encoder = Some(encoder);
+        self
+    }
+
     pub fn logical_codec(&self) -> Arc<dyn LogicalExtensionCodec> {
+        let base = self
+            .scan_scope_encoder
+            .as_ref()
+            .map_or_else(lance::logical_codec, |encoder| {
+                lance::logical_codec_with_scope_encoder(encoder.clone())
+            });
         if self.codecs.is_empty() {
-            lance::logical_codec()
+            base
         } else {
-            Arc::new(super::codec::LogicalCodec(
-                self.clone(),
-                lance::logical_codec(),
-            ))
+            Arc::new(super::codec::LogicalCodec(self.clone(), base))
         }
     }
 

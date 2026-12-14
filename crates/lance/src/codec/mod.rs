@@ -31,9 +31,32 @@ const GUARDED_APPEND_MAGIC: &[u8] = b"erica-lance-guarded-append-v1\0";
 const SCOPED_MAINTENANCE_MAGIC: &[u8] = b"erica-lance-scoped-table-maintenance-v1\0";
 const GUARDED_DELETE_MAGIC: &[u8] = b"erica-lance-guarded-delete-v1\0";
 
+/// The capability implied by a scoped logical provider. Storage still checks
+/// the physical operation independently when the executor opens the dataset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanOperation {
+    Read,
+    Write(crate::WriteKind),
+    TableMaintenance(crate::MaintenanceKind),
+}
+
+/// Assign a wire lookup key to a plan that the trusted caller has already
+/// authorized. Arguments are the bound scope, exact dataset URI and operation.
+/// Return only a non-credential scope accepted by the receiving resolver.
+pub type ScanScopeEncoder = dyn Fn(&str, &str, ScanOperation) -> Result<String> + Send + Sync;
+
 pub fn logical_codec() -> Arc<dyn LogicalExtensionCodec> {
     Arc::new(logical::LogicalCodec::default())
 }
+
+/// As `logical_codec`, with a frontend-only mapping of scoped provider keys.
+/// Decoders and wire formats are identical; unscoped providers are unchanged.
+pub fn logical_codec_with_scope_encoder(
+    encoder: Arc<ScanScopeEncoder>,
+) -> Arc<dyn LogicalExtensionCodec> {
+    Arc::new(logical::LogicalCodec::with_scope_encoder(encoder))
+}
+
 pub fn physical_codec() -> Arc<dyn PhysicalExtensionCodec> {
     Arc::new(physical::PhysicalCodec::default())
 }
@@ -117,8 +140,17 @@ fn encode_vector<T: Serialize>(
     value: &T,
     buf: &mut Vec<u8>,
 ) -> Result<()> {
+    encode_vector_with_scope(table, value, table.scan_scope.as_deref(), buf)
+}
+
+fn encode_vector_with_scope<T: Serialize>(
+    table: &crate::VectorTable,
+    value: &T,
+    scope: Option<&str>,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
     let tag = vector_tag(table);
-    if let Some(scope) = &table.scan_scope {
+    if let Some(scope) = scope {
         buf.extend_from_slice(SCOPED_VECTOR_MAGIC);
         encode(tag, &(value, scope), buf)
     } else {

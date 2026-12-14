@@ -37,7 +37,8 @@ pub use catalog_write::{
     prepare_catalog_write, publish_catalog_change, validate_catalog_change, CatalogChange,
 };
 pub use codec::{
-    logical_codec, physical_codec, physical_codec_for_executor, physical_codec_with_embedding,
+    logical_codec, logical_codec_with_scope_encoder, physical_codec, physical_codec_for_executor,
+    physical_codec_with_embedding, ScanOperation, ScanScopeEncoder,
 };
 pub use compat::{scheduler_session_state, SerializableMemoryProjection};
 pub use fts::{
