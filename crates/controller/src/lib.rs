@@ -35,3 +35,7 @@ pub use extensions::{
 };
 pub use server::{FrontendAuth, FrontendConfig, FrontendServer, FrontendTls, ScopedReadConfig};
 pub use warehouse::WAREHOUSE_HEADER;
+
+/// Initial schema for a fresh, dedicated scoped-journal installation. Apply
+/// once with a migration login, never as part of serving frontend startup.
+pub const SCOPED_JOURNAL_SQL: &str = include_str!("control/scoped_journal.sql");

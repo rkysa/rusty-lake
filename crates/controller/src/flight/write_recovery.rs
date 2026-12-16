@@ -1,4 +1,4 @@
-//! Exact commit recovery for a single operation in the caller's local journal.
+//! Exact commit recovery for a single operation in the caller's bound journal.
 use std::sync::Arc;
 
 use datafusion::sql::sqlparser::{
@@ -102,11 +102,11 @@ impl SqlService {
         .await
         .map_err(|_| Status::deadline_exceeded("Write operation recovery timed out"))??;
         if let Some(proof) = proof {
-            // Keep both the journal owner and the gate until fsync completes,
-            // including if the client disconnects after final admission.
-            tokio::task::spawn_blocking(move || {
+            // Hold the journal and gate through durable completion even if the
+            // client disconnects after final admission.
+            tokio::spawn(async move {
                 let _gate = gate;
-                proof.record()
+                proof.record().await
             })
             .await
             .map_err(|_| Status::unavailable("Write operation recovery unavailable"))??;

@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::{ExtensionCaller, ScopedReadAccess};
 
 pub(crate) mod journals;
-use journals::{LocalWriteJournals, WarehouseWrite};
+use journals::{ScopedJournals, WarehouseWrite};
 
 #[cfg(test)]
 mod revision_tests;
@@ -59,12 +59,12 @@ type Selection = Option<(Arc<LanceCatalog>, Uuid)>;
 pub(crate) struct ScopedWarehouses {
     select: Box<Callback<Selection>>,
     recheck: Box<Callback<Option<ScopedReadAccess>>>,
-    journals: LocalWriteJournals,
+    journals: ScopedJournals,
     admission_revisions: bool,
 }
 
 impl ScopedWarehouses {
-    pub(crate) fn new<F, Fut, C, Check>(select: F, recheck: C, journals: LocalWriteJournals) -> Self
+    pub(crate) fn new<F, Fut, C, Check>(select: F, recheck: C, journals: ScopedJournals) -> Self
     where
         F: Fn(ExtensionCaller, String) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = anyhow::Result<Selection>> + Send + 'static,

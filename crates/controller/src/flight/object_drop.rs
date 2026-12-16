@@ -59,11 +59,12 @@ impl SqlService {
         let owner = principal.ownership_subject.to_string();
         let policy = Access::for_snapshot(snapshot.ownership());
         let key = lance::ledger_key(&path);
-        let journal = write.journal.scoped_journal()?.clone();
+        let journal = write.journal.clone();
 
         if conditional {
             if let Some(parent) = journal
                 .absent_drop_request(&request_id, &key, sql, &owner)
+                .await
                 .map_err(journal_error)?
             {
                 let live = self.current_scoped_caller(&caller, &write).await?;
@@ -82,6 +83,7 @@ impl SqlService {
         }
         if let Some((operation_id, dropped)) = journal
             .object_drop_request(&request_id, &key, sql, &owner, resource)
+            .await
             .map_err(journal_error)?
         {
             let original = dropped.identity();
@@ -102,9 +104,9 @@ impl SqlService {
             if let Some(proof) = proof.map_err(|_| {
                 Status::deadline_exceeded(format!("Warehouse {command} evidence timed out"))
             })?? {
-                tokio::task::spawn_blocking(move || {
+                tokio::spawn(async move {
                     let _gate = gate;
-                    proof.record()
+                    proof.record().await
                 })
                 .await
                 .map_err(write_status)??;
@@ -120,10 +122,11 @@ impl SqlService {
             let parent =
                 policy.missing_drop_parent(&Self::warehouse_reader(&live)?.access, &path, true)?;
             let sql = sql.to_owned();
-            tokio::task::spawn_blocking(move || {
+            tokio::spawn(async move {
                 let _gate = gate;
                 journal
-                    .record_absent_drop(&snapshot, parent, key, sql, request_id, owner)
+                    .record_absent_drop(snapshot, parent, key, sql, request_id, owner)
+                    .await
                     .map_err(journal_error)
             })
             .await
@@ -133,7 +136,10 @@ impl SqlService {
         let original = policy.owner(principal, &path, resource)?;
         let intent = tokio::time::timeout(self.app.execution_timeout, async {
             journal.reconcile(None).await.map_err(journal_error)?;
-            journal.admit_namespace_change().map_err(journal_error)?;
+            journal
+                .admit_namespace_change()
+                .await
+                .map_err(journal_error)?;
             let prepared = match resource {
                 Resource::Relation(RelationKind::View) => {
                     snapshot.prepare_drop_view(&path, original).await
@@ -165,22 +171,18 @@ impl SqlService {
         let sql = sql.to_owned();
         tokio::spawn(async move {
             let _gate = gate;
-            let store = journal.clone();
             let publish_intent = intent.clone();
-            let op = tokio::task::spawn_blocking(move || {
-                store
-                    .begin_object_drop(
-                        key,
-                        &sql,
-                        intent,
-                        &request_id,
-                        &owner,
-                        DroppedObject::new(resource, original),
-                    )
-                    .map_err(journal_error)
-            })
-            .await
-            .map_err(write_status)??;
+            let op = journal
+                .begin_object_drop(
+                    key,
+                    sql,
+                    intent,
+                    request_id,
+                    owner,
+                    DroppedObject::new(resource, original),
+                )
+                .await
+                .map_err(journal_error)?;
             let published = match resource {
                 Resource::Relation(RelationKind::View) => {
                     snapshot
@@ -206,21 +208,15 @@ impl SqlService {
                     )
                 })?;
                 if let Some(proof) = proof {
-                    tokio::task::spawn_blocking(move || proof.record())
-                        .await
-                        .map_err(write_status)??;
+                    proof.record().await?;
                 }
             } else {
-                tokio::task::spawn_blocking(move || {
-                    journal.committed(&op.id, 0).map_err(|_| {
-                        operation_error(
-                            &op.id,
-                            &format!("Warehouse {command} completion could not be recorded"),
-                        )
-                    })
-                })
-                .await
-                .map_err(write_status)??;
+                journal.committed(&op.id, 0).await.map_err(|_| {
+                    operation_error(
+                        &op.id,
+                        &format!("Warehouse {command} completion could not be recorded"),
+                    )
+                })?;
             }
             Ok(0)
         })

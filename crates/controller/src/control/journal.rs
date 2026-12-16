@@ -20,6 +20,10 @@ use tonic::Status;
 mod absent_drop;
 #[path = "cold_journal.rs"]
 mod cold;
+#[path = "scoped_access.rs"]
+mod scoped_access;
+#[path = "scoped_postgres.rs"]
+pub(crate) mod scoped_postgres;
 pub use cold::ColdScopedJournal;
 
 pub(crate) type Key = [String; 3];
@@ -65,6 +69,43 @@ impl Operation {
             ));
         }
         Ok(())
+    }
+
+    fn pending(
+        key: Key,
+        sql: &str,
+        intent: lance::WriteIntent,
+        request_id: Option<String>,
+        owner: Option<String>,
+        effect: Option<BoundCatalogEffect>,
+    ) -> Self {
+        let mut op = Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id,
+            owner,
+            key,
+            sql: sql.into(),
+            intent,
+            dropped_view: None,
+            dropped_table: None,
+            dropped_namespace: None,
+            absent_parent: None,
+            table_owner_transfer: None,
+            state: "pending".into(),
+            rows: None,
+        };
+        match effect {
+            Some(BoundCatalogEffect::Drop(DroppedObject::View(id))) => op.dropped_view = Some(id),
+            Some(BoundCatalogEffect::Drop(DroppedObject::Table(id))) => op.dropped_table = Some(id),
+            Some(BoundCatalogEffect::Drop(DroppedObject::Namespace(id))) => {
+                op.dropped_namespace = Some(id)
+            }
+            Some(BoundCatalogEffect::Transfer(transfer)) => {
+                op.table_owner_transfer = Some(transfer)
+            }
+            None => (),
+        }
+        op
     }
 
     fn dropped_object(&self) -> Option<DroppedObject> {
@@ -224,6 +265,20 @@ impl VerifiedScopedCommit {
 }
 
 impl ScopedRecovery {
+    async fn committed_rows(&self, op: &Operation) -> Result<Option<i64>, Status> {
+        match op.state.as_str() {
+            "committed" => return Ok(None),
+            "pending" => (),
+            _ => return Err(recovery_unresolved()),
+        }
+        let snapshot = self.snapshot().await.ok_or_else(recovery_unresolved)?;
+        let rows = scoped_committed_rows(&snapshot, op)
+            .await
+            .and_then(|rows| i64::try_from(rows).ok())
+            .ok_or_else(recovery_unresolved)?;
+        Ok(Some(rows))
+    }
+
     async fn snapshot(&self) -> Option<lance::ScopedCatalogSnapshot> {
         // Errors and catalog replacements are not evidence of non-publication.
         self.catalog
@@ -277,6 +332,19 @@ fn valid_scoped_dataset_request(
             }
             _ => false,
         }
+}
+
+pub(super) fn blocked(id: &str, scoped: bool) -> Status {
+    let inspection = if scoped {
+        "use SHOW WRITE OPERATIONS if authorized"
+    } else {
+        "inspect system.write_operations"
+    };
+    let mut status = Status::failed_precondition(format!("Table write blocked by unresolved operation {id}; {inspection}. No automatic retry or timeout unlock."));
+    status
+        .metadata_mut()
+        .insert("erica-operation-id", id.parse().expect("UUID metadata"));
+    status
 }
 
 fn recovery_unavailable() -> Status {
@@ -412,112 +480,115 @@ impl Journal {
     }
 
     fn validate_records(ledger: &Ledger) -> anyhow::Result<()> {
-        let scoped = ledger.scoped.as_ref();
         for (id, op) in &ledger.operations {
-            absent_drop::validate(ledger, op)?;
+            Self::validate_record(ledger, id, op)?;
+        }
+        Ok(())
+    }
+
+    fn validate_record(ledger: &Ledger, id: &str, op: &Operation) -> anyhow::Result<()> {
+        let scoped = ledger.scoped.as_ref();
+        absent_drop::validate(ledger, op)?;
+        anyhow::ensure!(
+            id == &op.id && uuid::Uuid::parse_str(id).is_ok(),
+            "Invalid operation identity"
+        );
+        anyhow::ensure!(
+            matches!(op.state.as_str(), "pending" | "committed" | "fenced"),
+            "Invalid operation state"
+        );
+        anyhow::ensure!(
+            (matches!(op.state.as_str(), "pending" | "fenced") && op.rows.is_none())
+                || (op.state == "committed" && op.rows.is_some_and(|rows| rows >= 0)),
+            "Invalid operation result"
+        );
+        // Schema is a reversible projection of the namespace suffix.
+        for (i, component) in op.key.iter().enumerate() {
             anyhow::ensure!(
-                id == &op.id && uuid::Uuid::parse_str(id).is_ok(),
-                "Invalid operation identity"
+                component
+                    .split(if i == 1 { '.' } else { '\0' })
+                    .all(|part| !part.is_empty()
+                        && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                    && !component.contains('\0'),
+                "Invalid destination key"
             );
+        }
+        anyhow::ensure!(!op.intent.uri.is_empty(), "Missing dataset URI");
+        anyhow::ensure!(
+            op.intent.read_version > 0 && !op.intent.creation_transaction.is_empty(),
+            "Invalid dataset identity"
+        );
+        anyhow::ensure!(
+            op.intent.mutation_id.is_empty()
+                || uuid::Uuid::parse_str(&op.intent.mutation_id).is_ok(),
+            "Invalid mutation identity"
+        );
+        if matches!(
+            op.intent.kind,
+            lance::WriteKind::ScopedDelete
+                | lance::WriteKind::ScopedFtsIndex
+                | lance::WriteKind::ScopedFtsOptimize
+                | lance::WriteKind::ScopedFtsDrop
+                | lance::WriteKind::ScopedMaintenance
+        ) {
             anyhow::ensure!(
-                matches!(op.state.as_str(), "pending" | "committed" | "fenced"),
-                "Invalid operation state"
+                scoped.is_some()
+                    && op.state != "fenced"
+                    && (op.intent.kind == lance::WriteKind::ScopedDelete
+                        || op.rows.unwrap_or(0) == 0)
+                    && valid_scoped_dataset_request(
+                        &op.key,
+                        &op.sql,
+                        &op.intent,
+                        op.request_id.as_deref(),
+                        op.owner.as_deref(),
+                    ),
+                "Invalid scoped dataset mutation record"
             );
+        }
+        if op.dropped_view.is_some() || op.dropped_table.is_some() || op.dropped_namespace.is_some()
+        {
             anyhow::ensure!(
-                (matches!(op.state.as_str(), "pending" | "fenced") && op.rows.is_none())
-                    || (op.state == "committed" && op.rows.is_some_and(|rows| rows >= 0)),
-                "Invalid operation result"
+                scoped.is_some()
+                    && op.intent.kind == lance::WriteKind::Catalog
+                    && op
+                        .owner
+                        .as_deref()
+                        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                    && op
+                        .request_id
+                        .as_deref()
+                        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                    && op
+                        .dropped_object()
+                        .and_then(|drop| drop.bound_path(&op.key, &op.sql))
+                        .is_some()
+                    && matches!(
+                        (op.state.as_str(), op.rows),
+                        ("pending", None) | ("committed", Some(0))
+                    ),
+                "Invalid scoped drop record"
             );
-            // Schema is a reversible projection of the namespace suffix.
-            for (i, component) in op.key.iter().enumerate() {
-                anyhow::ensure!(
-                    component
-                        .split(if i == 1 { '.' } else { '\0' })
-                        .all(|part| !part.is_empty()
-                            && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
-                        && !component.contains('\0'),
-                    "Invalid destination key"
-                );
-            }
-            anyhow::ensure!(!op.intent.uri.is_empty(), "Missing dataset URI");
+        }
+        if let Some(transfer) = op.table_owner_transfer {
             anyhow::ensure!(
-                op.intent.read_version > 0 && !op.intent.creation_transaction.is_empty(),
-                "Invalid dataset identity"
+                scoped.is_some()
+                    && op.dropped_view.is_none()
+                    && op.dropped_table.is_none()
+                    && op.dropped_namespace.is_none()
+                    && transfer.valid(
+                        &op.key,
+                        &op.sql,
+                        &op.intent,
+                        op.request_id.as_deref(),
+                        op.owner.as_deref()
+                    )
+                    && matches!(
+                        (op.state.as_str(), op.rows),
+                        ("pending", None) | ("committed", Some(0))
+                    ),
+                "Invalid scoped table ownership transfer record"
             );
-            anyhow::ensure!(
-                op.intent.mutation_id.is_empty()
-                    || uuid::Uuid::parse_str(&op.intent.mutation_id).is_ok(),
-                "Invalid mutation identity"
-            );
-            if matches!(
-                op.intent.kind,
-                lance::WriteKind::ScopedDelete
-                    | lance::WriteKind::ScopedFtsIndex
-                    | lance::WriteKind::ScopedFtsOptimize
-                    | lance::WriteKind::ScopedFtsDrop
-                    | lance::WriteKind::ScopedMaintenance
-            ) {
-                anyhow::ensure!(
-                    scoped.is_some()
-                        && op.state != "fenced"
-                        && (op.intent.kind == lance::WriteKind::ScopedDelete
-                            || op.rows.unwrap_or(0) == 0)
-                        && valid_scoped_dataset_request(
-                            &op.key,
-                            &op.sql,
-                            &op.intent,
-                            op.request_id.as_deref(),
-                            op.owner.as_deref(),
-                        ),
-                    "Invalid scoped dataset mutation record"
-                );
-            }
-            if op.dropped_view.is_some()
-                || op.dropped_table.is_some()
-                || op.dropped_namespace.is_some()
-            {
-                anyhow::ensure!(
-                    scoped.is_some()
-                        && op.intent.kind == lance::WriteKind::Catalog
-                        && op
-                            .owner
-                            .as_deref()
-                            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-                        && op
-                            .request_id
-                            .as_deref()
-                            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-                        && op
-                            .dropped_object()
-                            .and_then(|drop| drop.bound_path(&op.key, &op.sql))
-                            .is_some()
-                        && matches!(
-                            (op.state.as_str(), op.rows),
-                            ("pending", None) | ("committed", Some(0))
-                        ),
-                    "Invalid scoped drop record"
-                );
-            }
-            if let Some(transfer) = op.table_owner_transfer {
-                anyhow::ensure!(
-                    scoped.is_some()
-                        && op.dropped_view.is_none()
-                        && op.dropped_table.is_none()
-                        && op.dropped_namespace.is_none()
-                        && transfer.valid(
-                            &op.key,
-                            &op.sql,
-                            &op.intent,
-                            op.request_id.as_deref(),
-                            op.owner.as_deref()
-                        )
-                        && matches!(
-                            (op.state.as_str(), op.rows),
-                            ("pending", None) | ("committed", Some(0))
-                        ),
-                    "Invalid scoped table ownership transfer record"
-                );
-            }
         }
         Ok(())
     }
@@ -652,15 +723,18 @@ impl Journal {
             Some(BoundCatalogEffect::Transfer(transfer)),
         )
     }
+}
 
-    pub(crate) fn table_owner_transfer_request(
+impl super::Control {
+    pub(crate) async fn table_owner_transfer_request(
         &self,
         request_id: &str,
         key: &Key,
         sql: &str,
         owner: &str,
     ) -> Result<Option<(String, TableOwnerTransfer)>, Status> {
-        self.scoped_request(request_id, key, sql, owner)?
+        self.scoped_request(request_id, key, sql, owner)
+            .await?
             .map(|op| {
                 let transfer = op.table_owner_transfer.ok_or_else(|| {
                     Status::failed_precondition("Missing original table ownership transfer")
@@ -672,7 +746,7 @@ impl Journal {
 
     /// Check request ownership and its exact statement without reconciling or
     /// examining the current destination. Only an admitted drop can be replayed.
-    pub(crate) fn object_drop_request(
+    pub(crate) async fn object_drop_request(
         &self,
         request_id: &str,
         key: &Key,
@@ -680,7 +754,8 @@ impl Journal {
         owner: &str,
         resource: Resource,
     ) -> Result<Option<(String, DroppedObject)>, Status> {
-        self.scoped_request(request_id, key, sql, owner)?
+        self.scoped_request(request_id, key, sql, owner)
+            .await?
             .map(|op| {
                 let original = op
                     .dropped_object()
@@ -690,7 +765,9 @@ impl Journal {
             })
             .transpose()
     }
+}
 
+impl Journal {
     fn scoped_request(
         &self,
         request_id: &str,
@@ -771,35 +848,7 @@ impl Journal {
         }) {
             return Err(Status::failed_precondition("Table has an unresolved write"));
         }
-        let op = Operation {
-            id: uuid::Uuid::new_v4().to_string(),
-            request_id,
-            owner,
-            key,
-            sql: sql.into(),
-            intent,
-            dropped_view: match effect {
-                Some(BoundCatalogEffect::Drop(DroppedObject::View(identity))) => Some(identity),
-                _ => None,
-            },
-            dropped_table: match effect {
-                Some(BoundCatalogEffect::Drop(DroppedObject::Table(identity))) => Some(identity),
-                _ => None,
-            },
-            dropped_namespace: match effect {
-                Some(BoundCatalogEffect::Drop(DroppedObject::Namespace(identity))) => {
-                    Some(identity)
-                }
-                _ => None,
-            },
-            absent_parent: None,
-            table_owner_transfer: match effect {
-                Some(BoundCatalogEffect::Transfer(transfer)) => Some(transfer),
-                _ => None,
-            },
-            state: "pending".into(),
-            rows: None,
-        };
+        let op = Operation::pending(key, sql, intent, request_id, owner, effect);
         state.pending.insert(op.id.clone());
         state.ledger.operations.insert(op.id.clone(), op.clone());
         Self::persist(&self.directory, &mut state)?;
@@ -869,17 +918,7 @@ impl Journal {
                 recovery_unavailable()
             }
         })?;
-        match op.state.as_str() {
-            "committed" => return Ok(None),
-            "pending" => (),
-            _ => return Err(recovery_unresolved()),
-        }
-        let snapshot = scope.snapshot().await.ok_or_else(recovery_unresolved)?;
-        let rows = scoped_committed_rows(&snapshot, &op)
-            .await
-            .and_then(|rows| i64::try_from(rows).ok())
-            .ok_or_else(recovery_unresolved)?;
-        Ok(Some(rows))
+        scope.committed_rows(&op).await
     }
 
     fn record_scoped_commit(&self, id: &str, rows: i64) -> Result<(), Status> {
@@ -995,16 +1034,7 @@ impl Journal {
                     || op.intent.kind == lance::WriteKind::Catalog
                     || op.intent.uri == super::postgres::OPAQUE_URI)
         }) {
-            let inspection = if self.scoped.is_some() {
-                "use SHOW WRITE OPERATIONS if authorized"
-            } else {
-                "inspect system.write_operations"
-            };
-            let mut status = Status::failed_precondition(format!("Table write blocked by unresolved operation {}; {inspection}. No automatic retry or timeout unlock.", op.id));
-            status
-                .metadata_mut()
-                .insert("erica-operation-id", op.id.parse().expect("UUID metadata"));
-            return Err(status);
+            return Err(blocked(&op.id, self.is_scoped()));
         }
         Ok(())
     }

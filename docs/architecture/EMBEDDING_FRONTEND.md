@@ -75,15 +75,25 @@ Existing saved views can be queried and discovered only when the caller can read
 
 [Creating](#opt-in-to-view-creation) and [dropping](#opt-in-to-view-deletion) views require separate opt-ins. Index operations and table maintenance also require separate opt-ins; see [scoped maintenance](../scoped-storage-maintenance.md). Built-in managed accounts are not available in this mode. Configure [worker storage scoping](QUERY_EXTENSIONS.md#scope-lance-storage-on-workers) for each returned catalog and keep the scheduler and workers private. The stock startup APIs and clients do not need this header.
 
-Optional `config.with_local_write_journal(id, catalog.clone(), state_dir)` prepares a local journal at startup. To enroll warehouses added after startup, use `config.with_local_write_journal_resolver(|id, catalog| ...)`. The resolver runs after authorized catalog selection for an ID with no journal. It must return promptly with a stable, absolute, private directory for that ID, or `Ok(None)` to leave the session read-only. An error, an occupied directory, or an incompatible journal fails login instead of falling back. Neither option enables writes by itself.
+### Choose a scoped write journal
+
+Choose one backend before serving writes. Both are optional. Neither turns on a write feature, grants privileges, nor migrates existing history. Never switch an existing warehouse to an empty journal.
+
+**Local files.** `config.with_local_write_journal(id, catalog.clone(), state_dir)` prepares a local journal at startup. To enroll warehouses added after startup, use `config.with_local_write_journal_resolver(|id, catalog| ...)`. The resolver runs after authorized catalog selection for an ID with no journal. It must return promptly with a stable, absolute, private directory for that ID, or `Ok(None)` to leave the session read-only. An error, an occupied directory, or an incompatible journal fails login instead of falling back. Neither option enables writes by itself.
 
 Give each warehouse a separate directory and have `select` return a clone of the same `Arc<LanceCatalog>` for an enrolled ID while the frontend is running. Across restarts the journal must reopen with the same warehouse ID, catalog root, and manifest generation. Stock startup cannot use a scoped journal. The directory lock protects against another process opening the same directory, not against owners on separate hosts.
+
+**PostgreSQL.** For a new installation without persistent frontend storage, install [`controller::SCOPED_JOURNAL_SQL`](../../crates/controller/src/control/scoped_journal.sql) once in a transaction using a migration role. Grant the serving role only `USAGE` on `warehouse_journal`, `SELECT` on its three tables, `INSERT` on `bindings` and `operations`, `UPDATE (epoch)` on `owner`, and `UPDATE (payload)` on `operations`. Protect database access and backups: the journal retains exact SQL and request identities. This is separate from the stock server's `--control-database`.
+
+Call `config.with_postgres_write_journals(client, resolve)` instead of the local methods. Supply a dedicated, direct `tokio_postgres::Client` to a durable primary, verify TLS over the network and drive the connection future. `resolve(&str, &LanceCatalog)` must promptly return the stable, non-nil `uuid::Uuid` for the **authorized** warehouse and catalog, or an error. Reuse the same catalog `Arc` while running. The first selection binds the UUID, warehouse ID, catalog root and creation generation; a mismatch fails login. Request IDs are unique within a warehouse, not across warehouses.
+
+Use one frontend per journal database. It holds a session advisory lock, checks that lock and its ownership epoch in every journal transaction, and stops serving if its ownership probe fails. Do not use transaction pooling, reconnect the session, or promote a replica that may have lost acknowledged commits. A new owner does not fence old workers. Stop old processes and verify quiescence before replacement. An unacknowledged admission never permits dispatch, but can leave a pending record. Database commits and object publication are separate; never clear a barrier by deleting records or rerunning SQL.
 
 When opened, a journal can confirm a pending append, filtered `DELETE`, or a table, namespace, or view creation or drop by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. A drop also binds the original object's identity. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
 
 ### Opt in to write-journal inspection
 
-Enable `config.with_write_operation_inspection()` with a local journal source. The host must independently return `ScopedReadAccess::with_inspect_write_operations()` for the current principal and bound warehouse. Table ownership, role management, and a catalog-free session do not grant this permission. A session without a bound journal cannot inspect another journal. The server checks the current grant when issuing and redeeming result tickets, including prepared queries.
+Enable `config.with_write_operation_inspection()` with either journal backend. The host must independently return `ScopedReadAccess::with_inspect_write_operations()` for the current principal and bound warehouse. Table ownership, role management, and a catalog-free session do not grant this permission. A session without a bound journal cannot inspect another journal. The server checks the current grant when issuing and redeeming result tickets, including prepared queries.
 
 ```sql
 SHOW WRITE OPERATIONS;
@@ -93,7 +103,7 @@ Run this as a Flight SQL query on the same connection as warehouse reads. No war
 
 ### Opt in to write-operation recovery
 
-Enable `config.with_write_operation_recovery()` with a local journal source. The host must return `ScopedReadAccess::with_recover_write_operations()` for the current principal and bound warehouse. This permission is independent of data access, write-journal inspection, ownership, and role management. It is rechecked before reading evidence and again before recording an outcome.
+Enable `config.with_write_operation_recovery()` with either journal backend. The host must return `ScopedReadAccess::with_recover_write_operations()` for the current principal and bound warehouse. This permission is independent of data access, write-journal inspection, ownership, and role management. It is rechecked before reading evidence and again before recording an outcome.
 
 ```sql
 RECOVER WRITE OPERATION '01234567-89ab-4cde-8fab-0123456789ab';
@@ -114,7 +124,7 @@ Matching `erica-request-id` retries by the same authorized principal return the 
 
 ### Opt in to filtered row deletion
 
-`config.with_delete()` enables statement updates such as `DELETE FROM erica.public.orders WHERE id = 42`. It is off by default and requires a bound local journal. The caller needs ownership or `DELETE` (`ScopedReadAccess::with_delete`) on that table and ownership or `USAGE` on each ancestor. `DELETE` does not grant `SELECT`. Each worker must independently authorize the scope and dataset with `ScanStorageResolver::resolve_delete`; allowing reads or appends does not authorize deletion. Use the same revision on the frontend, scheduler, and workers.
+`config.with_delete()` enables statement updates such as `DELETE FROM erica.public.orders WHERE id = 42`. It is off by default and requires a bound journal. The caller needs ownership or `DELETE` (`ScopedReadAccess::with_delete`) on that table and ownership or `USAGE` on each ancestor. `DELETE` does not grant `SELECT`. Each worker must independently authorize the scope and dataset with `ScanStorageResolver::resolve_delete`; allowing reads or appends does not authorize deletion. Use the same revision on the frontend, scheduler, and workers.
 
 Filter one native table using unqualified columns, comparisons with numeric, string, or boolean literals, and `IS [NOT] NULL`. Combine filters with `AND`, `OR`, `NOT`, and parentheses. Views, missing `WHERE`, aliases, joins, subqueries, SQL functions, parameters, and `RETURNING` are not supported in this scoped mode.
 
@@ -122,7 +132,7 @@ Supply an `erica-request-id` UUID on the first attempt and reuse it with the exa
 
 ### Opt in to full-text index creation
 
-`config.with_create_fts_index()` enables `CREATE INDEX orders_body ON erica.public.orders USING INVERTED (body)` as a Flight SQL statement update. It is off by default and requires a bound local journal, direct or role ownership of the native table, and ownership or `USAGE` on each ancestor. Supply one named text column, without options or `IF NOT EXISTS`. Inspection is separately available through the read-only `fts_indexes` function. This option does not enable optimization, replacement, deletion, or vector index creation.
+`config.with_create_fts_index()` enables `CREATE INDEX orders_body ON erica.public.orders USING INVERTED (body)` as a Flight SQL statement update. It is off by default and requires a bound journal, direct or role ownership of the native table, and ownership or `USAGE` on each ancestor. Supply one named text column, without options or `IF NOT EXISTS`. Inspection is separately available through the read-only `fts_indexes` function. This option does not enable optimization, replacement, deletion, or vector index creation.
 
 Use the same Rusty Lake revision on the frontend, scheduler, and workers. Each worker must approve the exact scope and dataset through `ScanStorageResolver::resolve_fts_index_create`; reads, appends, and deletes do not authorize index creation. The worker builds a native inverted index and commits only the next version of that table. A fresh `fts_search` can use fuzzy matching once every queried fragment is covered.
 
@@ -130,7 +140,7 @@ Send an `erica-request-id` UUID on the first attempt (CLI `--update --request-id
 
 ### Opt in to full-text index optimization
 
-`config.with_optimize_fts_index()` enables `CALL optimize_fts_index('erica.public.orders', 'orders_body')` as a Flight SQL statement update. It is off by default and independent of creation. It requires a bound local journal, direct or role ownership of the native table, and ownership or `USAGE` on each ancestor. Only a named inverted index on one text column is supported. Views, table-wide maintenance, vector indexes, and datasets with external base paths or fragment reuse history are not supported.
+`config.with_optimize_fts_index()` enables `CALL optimize_fts_index('erica.public.orders', 'orders_body')` as a Flight SQL statement update. It is off by default and independent of creation. It requires a bound journal, direct or role ownership of the native table, and ownership or `USAGE` on each ancestor. Only a named inverted index on one text column is supported. Views, table-wide maintenance, vector indexes, and datasets with external base paths or fragment reuse history are not supported.
 
 Each worker must independently approve the scope and dataset with `ScanStorageResolver::resolve_fts_index_optimize`. Use the same revision on the frontend, scheduler, and workers. The worker brings the named index up to date in the next version of that dataset without changing rows, other indexes or automatic cleanup settings. For an already covered index it records a zero-row receipt without rebuilding. Check coverage with a fresh `fts_indexes` query.
 
@@ -138,7 +148,7 @@ Supply an `erica-request-id` UUID and retry only with the same UUID, exact state
 
 ### Opt in to full-text index deletion
 
-`config.with_drop_fts_index()` enables `CALL drop_fts_index('erica.public.orders', 'orders_body')` as a Flight SQL statement update. It is off by default and independent of creation and optimization. It requires the bound local journal, current direct or role ownership of the native table, and ownership or `USAGE` on each ancestor. Use one existing named inverted index on a text column. This does not support vector indexes, external base paths, or fragment reuse history.
+`config.with_drop_fts_index()` enables `CALL drop_fts_index('erica.public.orders', 'orders_body')` as a Flight SQL statement update. It is off by default and independent of creation and optimization. It requires the bound journal, current direct or role ownership of the native table, and ownership or `USAGE` on each ancestor. Use one existing named inverted index on a text column. This does not support vector indexes, external base paths, or fragment reuse history.
 
 Use the same revision on the frontend, scheduler, and workers. Each worker must authorize the scope and dataset independently through `ScanStorageResolver::resolve_fts_index_drop`. The worker removes the original index entries from the next manifest only. It does not delete rows, index files, or other indexes, or run cleanup. Inspect the new snapshot with `fts_indexes`. Exact text search can still read the rows; fuzzy search needs full coverage from an inverted index.
 
@@ -188,7 +198,7 @@ An absent target produces a durable zero-row receipt, not a catalog mutation. Re
 
 ### Opt in to table ownership transfer
 
-`config.with_table_owner_transfer(resolve)` enables plain `ALTER TABLE erica.public.orders OWNER TO USER bob` as a Flight SQL statement update. The caller must currently own the native table and have `USAGE` (or ownership) on every ancestor. After checking ownership, the frontend asks the host to resolve the login in the warehouse bound to the session. Return the stable UUID of another active member or deny the transfer. A bound local journal is required. This changes only the owner in the manifest: the table ID, data, and explicit grants remain unchanged. The new owner still needs ancestor access to use the table. Transfers to roles are not supported. Alternatively, `config.with_owner_transfers(kinds, resolve)` enables the explicitly listed `OwnedObjectKind` values, including table, view and namespace, with the same bound-warehouse recipient resolution and journaled ownership checks.
+`config.with_table_owner_transfer(resolve)` enables plain `ALTER TABLE erica.public.orders OWNER TO USER bob` as a Flight SQL statement update. The caller must currently own the native table and have `USAGE` (or ownership) on every ancestor. After checking ownership, the frontend asks the host to resolve the login in the warehouse bound to the session. Return the stable UUID of another active member or deny the transfer. A bound journal is required. This changes only the owner in the manifest: the table ID, data, and explicit grants remain unchanged. The new owner still needs ancestor access to use the table. Transfers to roles are not supported. Alternatively, `config.with_owner_transfers(kinds, resolve)` enables the explicitly listed `OwnedObjectKind` values, including table, view and namespace, with the same bound-warehouse recipient resolution and journaled ownership checks.
 
 Supply an `erica-request-id` UUID on the first attempt (CLI `--update --request-id <uuid>`). The same original principal, warehouse, UUID, and exact SQL can only retrieve a receipt for the original transfer, subject to current ancestor access and, if applicable, original owning-role membership. Retry neither resolves the login again nor changes a later owner. If the original commit cannot be proven, the journal keeps its write barrier.
 

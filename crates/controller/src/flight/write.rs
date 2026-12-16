@@ -646,12 +646,11 @@ impl SqlService {
                     .reconcile(Some(&operation.key))
                     .await
                     .map_err(|e| operation_error(&operation.id, e))?;
-                if let Some(resolved) = journal
-                    .operations()
-                    .await?
-                    .into_iter()
-                    .find(|op| op.id == operation.id && op.state == "committed")
-                {
+                let resolved = journal
+                    .operation(&operation.id)
+                    .await
+                    .map_err(|e| operation_error(&operation.id, e))?;
+                if resolved.state == "committed" {
                     return Ok(resolved.rows.expect("committed result"));
                 }
                 // Scoped reconciliation only reads commit evidence. Without it,

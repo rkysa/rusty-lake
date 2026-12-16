@@ -21,7 +21,7 @@ async fn changing_only_the_ownership_subject_never_reuses_a_session() -> anyhow:
                     .with_admission_revision(epoch),
             )))
         },
-        LocalWriteJournals::open(vec![]).await?,
+        ScopedJournals::open(vec![]).await?,
     )
     .with_admission_revisions(true);
     let mut m = MetadataMap::new();
@@ -65,7 +65,7 @@ async fn admission_revision_never_revives_a_dormant_session() -> anyhow::Result<
                 ScopedReadAccess::new(id).with_admission_revision(Uuid::from_u128(rev.into())),
             )))
         },
-        LocalWriteJournals::open(vec![]).await?,
+        ScopedJournals::open(vec![]).await?,
     )
     .with_admission_revisions(true);
     let user: Arc<str> = "alice".into();

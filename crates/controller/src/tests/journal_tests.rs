@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 #[path = "scoped_fts_index.rs"]
 mod scoped_fts_index;
+#[path = "scoped_postgres.rs"]
+mod scoped_postgres;
 
 async fn fixture() -> (tempfile::TempDir, Arc<lance::LanceCatalog>) {
     let dir = tempfile::tempdir().unwrap();

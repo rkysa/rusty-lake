@@ -4,7 +4,7 @@ use lance::{LanceCatalog, WriteIntent, WriteKind};
 use tonic::{metadata::MetadataMap, Code};
 use uuid::Uuid;
 
-use super::{journals::LocalWriteJournals, ScopedWarehouses, WAREHOUSE_HEADER};
+use super::{journals::ScopedJournals, ScopedWarehouses, WAREHOUSE_HEADER};
 use crate::control::Journal;
 
 #[tokio::test]
@@ -38,13 +38,13 @@ async fn check_scoped_journal_replay(late: bool) -> anyhow::Result<()> {
         async move {
             let journals = if late {
                 let state = state.to_owned();
-                LocalWriteJournals::open(Vec::new())
+                ScopedJournals::open(Vec::new())
                     .await?
                     .with_directory_resolver(Some(Box::new(move |id, _| {
                         Ok(matches!(id, "acme" | "beta").then(|| state.join(id)))
                     })))
             } else {
-                LocalWriteJournals::open(vec![
+                ScopedJournals::open(vec![
                     ("acme".into(), acme.clone(), state.join("acme")),
                     ("beta".into(), beta.clone(), state.join("beta")),
                 ])
@@ -143,11 +143,11 @@ async fn check_scoped_journal_replay(late: bool) -> anyhow::Result<()> {
         }
     }
     assert!(
-        LocalWriteJournals::open(vec![("beta".into(), roots[1].clone(), state.join("acme"))])
+        ScopedJournals::open(vec![("beta".into(), roots[1].clone(), state.join("acme"))])
             .await
             .is_err()
     );
-    assert!(LocalWriteJournals::open(vec![(
+    assert!(ScopedJournals::open(vec![(
         "renamed".into(),
         roots[0].clone(),
         state.join("acme")
@@ -160,7 +160,7 @@ async fn check_scoped_journal_replay(late: bool) -> anyhow::Result<()> {
     std::fs::create_dir(root)?;
     let replacement = Arc::new(LanceCatalog::open_scoped(root, "acme", Default::default()).await?);
     assert!(
-        LocalWriteJournals::open(vec![("acme".into(), replacement, state.join("acme"))])
+        ScopedJournals::open(vec![("acme".into(), replacement, state.join("acme"))])
             .await
             .is_err()
     );
@@ -185,7 +185,7 @@ async fn late_journal_is_shared_but_cannot_be_rebound() -> anyhow::Result<()> {
     let same_root = make_catalog(a_root.to_str().unwrap(), "renamed").await?;
     let state = temp.path().join("state");
     let directory = state.clone();
-    let journals = LocalWriteJournals::open(vec![])
+    let journals = ScopedJournals::open(vec![])
         .await?
         .with_directory_resolver(Some(Box::new(move |id, _| {
             Ok(Some(directory.join(if id == "occupied" {
@@ -216,7 +216,7 @@ async fn selected_catalog_cannot_inherit_another_catalogs_journal() -> anyhow::R
             LanceCatalog::open_scoped(root.to_str().unwrap(), scope, Default::default()).await?,
         ));
     }
-    let journals = LocalWriteJournals::open(vec![(
+    let journals = ScopedJournals::open(vec![(
         "acme".into(),
         roots[0].clone(),
         temp.path().join("journal"),

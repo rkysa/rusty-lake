@@ -5,6 +5,6 @@ mod ledger;
 pub(crate) mod postgres;
 pub(crate) mod writes;
 
-pub(crate) use journal::Journal;
+pub(crate) use journal::{scoped_postgres, Journal};
 pub(crate) use ledger::Control;
 pub(crate) use postgres::Postgres;

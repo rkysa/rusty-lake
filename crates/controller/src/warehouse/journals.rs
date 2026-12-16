@@ -1,4 +1,4 @@
-//! Exclusive local journals, keyed by the same IDs used at login.
+//! Exclusive scoped journals, keyed by the same IDs used at login.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -10,7 +10,11 @@ use lance::LanceCatalog;
 use tokio::sync::{Mutex, OnceCell};
 
 use super::valid_warehouse_id;
-use crate::control::{writes::WriteLanes, Control, Journal};
+use crate::control::{scoped_postgres::Owner, writes::WriteLanes, Control, Journal};
+
+pub(crate) type JournalIdentity =
+    dyn Fn(&str, &LanceCatalog) -> anyhow::Result<uuid::Uuid> + Send + Sync;
+pub(crate) type PostgresJournals = (tokio_postgres::Client, Box<JournalIdentity>);
 
 pub(crate) type JournalConfig = (String, Arc<LanceCatalog>, PathBuf);
 pub(crate) type JournalDirectory =
@@ -34,22 +38,26 @@ impl Binding {
             id.to_owned(),
             generation.clone(),
         )?;
-        Ok(Self {
+        Ok(Self::new(catalog, generation, journal.into()))
+    }
+
+    fn new(catalog: Arc<LanceCatalog>, generation: String, journal: Control) -> Self {
+        Self {
             catalog,
             write_state: Arc::new(WarehouseWrite {
                 generation,
-                journal: journal.into(),
+                journal: Arc::new(journal),
                 lanes: WriteLanes::default(),
                 namespace_gate: Default::default(),
                 reconciled: OnceCell::new(),
             }),
-        })
+        }
     }
 }
 
 pub(crate) struct WarehouseWrite {
     pub(crate) generation: String,
-    pub(crate) journal: Control,
+    pub(crate) journal: Arc<Control>,
     pub(crate) lanes: WriteLanes,
     pub(crate) namespace_gate: Arc<tokio::sync::RwLock<()>>,
     reconciled: OnceCell<()>,
@@ -64,12 +72,13 @@ impl WarehouseWrite {
     }
 }
 
-pub(crate) struct LocalWriteJournals {
+pub(crate) struct ScopedJournals {
     bindings: Arc<Mutex<BTreeMap<String, Binding>>>,
     directory: Option<Box<JournalDirectory>>,
+    postgres: Option<(Arc<Owner>, Box<JournalIdentity>)>,
 }
 
-impl LocalWriteJournals {
+impl ScopedJournals {
     pub(crate) async fn open(config: Vec<JournalConfig>) -> anyhow::Result<Self> {
         let mut ids = BTreeSet::new();
         let mut roots = BTreeSet::new();
@@ -102,7 +111,20 @@ impl LocalWriteJournals {
         Ok(Self {
             bindings: Arc::new(Mutex::new(bindings)),
             directory: None,
+            postgres: None,
         })
+    }
+
+    pub(crate) async fn postgres((client, resolve): PostgresJournals) -> anyhow::Result<Self> {
+        Ok(Self {
+            bindings: Default::default(),
+            directory: None,
+            postgres: Some((Owner::claim(client).await?, resolve)),
+        })
+    }
+
+    pub(crate) fn postgres_owner(&self) -> Option<Arc<Owner>> {
+        self.postgres.as_ref().map(|(owner, _)| owner.clone())
     }
 
     pub(crate) fn with_directory_resolver(
@@ -119,9 +141,29 @@ impl LocalWriteJournals {
         catalog: &Arc<LanceCatalog>,
     ) -> anyhow::Result<Option<Arc<WarehouseWrite>>> {
         let existing = matching(&*self.bindings.lock().await, id, catalog)?;
-        let state = match existing {
-            Some(state) => state,
-            None => {
+        let state = match (existing, &self.postgres) {
+            (Some(state), _) => state,
+            (None, Some((owner, resolve))) => {
+                let uuid = resolve(id, catalog)?;
+                let generation = catalog.scoped_snapshot().await?.generation().to_owned();
+                let control = owner
+                    .bind(uuid, id, catalog.clone(), generation.clone())
+                    .await?;
+                let mut bindings = self.bindings.lock().await;
+                if let Some(state) = matching(&bindings, id, catalog)? {
+                    ensure!(
+                        state.generation == generation,
+                        "Journal catalog generation changed"
+                    );
+                    state
+                } else {
+                    let binding = Binding::new(catalog.clone(), generation, control);
+                    let state = binding.write_state.clone();
+                    bindings.insert(id.to_owned(), binding);
+                    state
+                }
+            }
+            (None, None) => {
                 let Some(resolve) = &self.directory else {
                     return Ok(None);
                 };

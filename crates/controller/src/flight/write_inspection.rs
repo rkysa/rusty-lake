@@ -70,10 +70,11 @@ impl SqlService {
         Ok(&warehouse.write_state.as_ref().ok_or_else(denied)?.journal)
     }
 
-    pub(super) fn write_operations(&self, caller: &Caller) -> Result<ResultPlan, Status> {
+    pub(super) async fn write_operations(&self, caller: &Caller) -> Result<ResultPlan, Status> {
         let pending = self
             .require_write_operation_inspection(caller)?
-            .pending_scoped_operations()?;
+            .pending_scoped_operations()
+            .await?;
         let batch = RecordBatch::try_new(
             schema(),
             vec![

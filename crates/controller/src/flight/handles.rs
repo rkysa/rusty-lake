@@ -321,8 +321,8 @@ impl SqlService {
         };
         if matches!(plan, ResultPlan::ShowWriteOperations) {
             // The middleware already refreshed this caller's warehouse grants
-            // for DoGet. Read the bound local journal now, not at ticket issue.
-            return self.output(self.write_operations(&caller)?).await;
+            // for DoGet. Read the bound journal now, not at ticket issue.
+            return self.output(self.write_operations(&caller).await?).await;
         }
         let _gate = self.namespace_gate.read().await;
         self.check_read_plan_locked(&plan, &caller).await?;

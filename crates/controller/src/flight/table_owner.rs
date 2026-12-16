@@ -41,10 +41,11 @@ impl SqlService {
         let policy = Access::for_snapshot(snapshot.ownership());
         let owner = principal.ownership_subject.to_string();
         let key = lance::ledger_key(&path);
-        let journal = write.journal.scoped_journal()?.clone();
+        let journal = write.journal.clone();
 
         if let Some((operation, transfer)) = journal
             .table_owner_transfer_request(&request_id, &key, sql, &owner)
+            .await
             .map_err(journal_error)?
         {
             // The original actor may retrieve the receipt, not exercise any
@@ -61,9 +62,9 @@ impl SqlService {
             if let Some(proof) = proof.map_err(|_| {
                 Status::deadline_exceeded("Warehouse ownership transfer evidence timed out")
             })?? {
-                tokio::task::spawn_blocking(move || {
+                tokio::spawn(async move {
                     let _gate = gate;
-                    proof.record()
+                    proof.record().await
                 })
                 .await
                 .map_err(write_status)??;
@@ -75,7 +76,10 @@ impl SqlService {
         let original = policy.owner(principal, &path, resource)?;
         let (intent, recipient) = tokio::time::timeout(deadline, async {
             journal.reconcile(None).await.map_err(journal_error)?;
-            journal.admit_namespace_change().map_err(journal_error)?;
+            journal
+                .admit_namespace_change()
+                .await
+                .map_err(journal_error)?;
             let recipient = resolve(reader.id.to_string(), login)
                 .await
                 .map_err(|_| Status::unavailable("Warehouse recipient authorization unavailable"))?
@@ -113,25 +117,21 @@ impl SqlService {
         let sql = sql.to_owned();
         tokio::spawn(async move {
             let _gate = gate;
-            let store = journal.clone();
             let publish_intent = intent.clone();
-            let op = tokio::task::spawn_blocking(move || {
-                store
-                    .begin_table_owner_transfer(
-                        key,
-                        &sql,
-                        intent,
-                        &request_id,
-                        &owner,
-                        TableOwnerTransfer {
-                            original,
-                            recipient,
-                        },
-                    )
-                    .map_err(journal_error)
-            })
-            .await
-            .map_err(write_status)??;
+            let op = journal
+                .begin_table_owner_transfer(
+                    key,
+                    sql,
+                    intent,
+                    request_id,
+                    owner,
+                    TableOwnerTransfer {
+                        original,
+                        recipient,
+                    },
+                )
+                .await
+                .map_err(journal_error)?;
             if snapshot
                 .publish_owner_transfer(&publish_intent, kind, &path, original, recipient)
                 .await
@@ -144,21 +144,15 @@ impl SqlService {
                     )
                 })?;
                 if let Some(proof) = proof {
-                    tokio::task::spawn_blocking(move || proof.record())
-                        .await
-                        .map_err(write_status)??;
+                    proof.record().await?;
                 }
             } else {
-                tokio::task::spawn_blocking(move || {
-                    journal.committed(&op.id, 0).map_err(|_| {
-                        operation_error(
-                            &op.id,
-                            "Warehouse table ownership transfer completion could not be recorded",
-                        )
-                    })
-                })
-                .await
-                .map_err(write_status)??;
+                journal.committed(&op.id, 0).await.map_err(|_| {
+                    operation_error(
+                        &op.id,
+                        "Warehouse table ownership transfer completion could not be recorded",
+                    )
+                })?;
             }
             Ok(0)
         })

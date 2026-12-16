@@ -49,9 +49,9 @@ pub(super) fn validate(ledger: &Ledger, op: &Operation) -> anyhow::Result<()> {
     Ok(())
 }
 
-impl Journal {
+impl crate::control::Control {
     /// Outer Option = found a no-op; inner Option = parent identity (None only for root).
-    pub(crate) fn absent_drop_request(
+    pub(crate) async fn absent_drop_request(
         &self,
         id: &str,
         key: &Key,
@@ -59,12 +59,15 @@ impl Journal {
         owner: &str,
     ) -> Result<Option<Option<Uuid>>, Status> {
         Ok(self
-            .scoped_request(id, key, sql, owner)?
+            .scoped_request(id, key, sql, owner)
+            .await?
             .filter(|op| op.intent.kind == lance::WriteKind::ScopedAbsentDrop)
             .map(|op| op.absent_parent))
     }
+}
 
-    pub(crate) fn record_absent_drop(
+impl Journal {
+    pub(super) fn record_absent_drop(
         &self,
         snapshot: &lance::ScopedCatalogSnapshot,
         parent: Option<Uuid>,
@@ -90,32 +93,44 @@ impl Journal {
         {
             return Err(Status::already_exists("Request identity already admitted"));
         }
-        if snapshot.generation() != scope.identity.catalog_generation {
-            return Err(Status::failed_precondition("Warehouse catalog changed"));
-        }
-        let op = Operation {
-            id: Uuid::new_v4().to_string(),
-            request_id: Some(request_id),
-            owner: Some(owner),
-            key,
-            sql,
-            intent: lance::WriteIntent {
-                kind: lance::WriteKind::ScopedAbsentDrop,
-                uri: format!("{}/__manifest", s.ledger.root.trim_end_matches('/')),
-                read_version: snapshot.version(),
-                mutation_id: String::new(),
-                creation_transaction: snapshot.generation().to_owned(),
-            },
-            dropped_view: None,
-            dropped_table: None,
-            dropped_namespace: None,
-            absent_parent: parent,
-            table_owner_transfer: None,
-            state: "committed".into(),
-            rows: Some(0),
-        };
+        let op = receipt(scope, snapshot, parent, key, sql, request_id, owner)?;
         validate(&s.ledger, &op).map_err(error)?;
         s.ledger.operations.insert(op.id.clone(), op);
         Self::persist(&self.directory, &mut s)
     }
+}
+
+pub(super) fn receipt(
+    scope: &ScopedRecovery,
+    snapshot: &lance::ScopedCatalogSnapshot,
+    parent: Option<Uuid>,
+    key: Key,
+    sql: String,
+    request_id: String,
+    owner: String,
+) -> Result<Operation, Status> {
+    if snapshot.generation() != scope.identity.catalog_generation {
+        return Err(Status::failed_precondition("Warehouse catalog changed"));
+    }
+    Ok(Operation {
+        id: Uuid::new_v4().to_string(),
+        request_id: Some(request_id),
+        owner: Some(owner),
+        key,
+        sql,
+        intent: lance::WriteIntent {
+            kind: lance::WriteKind::ScopedAbsentDrop,
+            uri: format!("{}/__manifest", scope.catalog.root().trim_end_matches('/')),
+            read_version: snapshot.version(),
+            mutation_id: String::new(),
+            creation_transaction: snapshot.generation().to_owned(),
+        },
+        dropped_view: None,
+        dropped_table: None,
+        dropped_namespace: None,
+        absent_parent: parent,
+        table_owner_transfer: None,
+        state: "committed".into(),
+        rows: Some(0),
+    })
 }

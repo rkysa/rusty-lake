@@ -11,10 +11,10 @@ use crate::{
     auth::{Auth, AuthLayer, ScopedIdentityProvider, SessionLimits},
     authorization::warehouse_sql::WarehouseGrantOptions,
     configuration::{App, FixedWarehouse},
-    control::{Control, Journal, Postgres},
+    control::{scoped_postgres::Owner, Control, Journal, Postgres},
     flight::SqlService,
     warehouse::{
-        journals::{JournalConfig, JournalDirectory, LocalWriteJournals},
+        journals::{JournalConfig, JournalDirectory, PostgresJournals, ScopedJournals},
         ScopedWarehouses, TableOwnerResolver,
     },
     ExtensionCaller, IdentityProvider, QueryExtensions, ScopedReadAccess,
@@ -109,6 +109,7 @@ enum ScopedLogin {
 pub struct ScopedReadConfig {
     local_journals: Vec<JournalConfig>,
     journal_directory: Option<Box<JournalDirectory>>,
+    postgres_journals: Option<PostgresJournals>,
     admission_revisions: bool,
     inspect_write_operations: bool,
     recover_write_operations: bool,
@@ -178,6 +179,7 @@ impl ScopedReadConfig {
         Self {
             local_journals: Vec::new(),
             journal_directory: None,
+            postgres_journals: None,
             admission_revisions: false,
             inspect_write_operations: false,
             recover_write_operations: false,
@@ -251,15 +253,30 @@ impl ScopedReadConfig {
         self
     }
 
+    /// Use a dedicated, non-pooled PostgreSQL session for all scoped journals.
+    /// The host supplies the connected client, drives its connection and resolves
+    /// each authorized catalog to its stable warehouse UUID. Install
+    /// [`crate::SCOPED_JOURNAL_SQL`] before starting the single frontend. Do not
+    /// mix with local journals or switch existing warehouses between backends.
+    /// A lost session fails closed until restart. This does not enable writes.
+    pub fn with_postgres_write_journals(
+        mut self,
+        client: tokio_postgres::Client,
+        resolve: impl Fn(&str, &LanceCatalog) -> anyhow::Result<uuid::Uuid> + Send + Sync + 'static,
+    ) -> Self {
+        self.postgres_journals = Some((client, Box::new(resolve)));
+        self
+    }
+
     /// Enable `SHOW WRITE OPERATIONS` for explicitly authorized sessions with
-    /// a bound local journal. This does not enable writes or recovery.
+    /// a bound journal. This does not enable writes or recovery.
     pub fn with_write_operation_inspection(mut self) -> Self {
         self.inspect_write_operations = true;
         self
     }
 
     /// Enable `RECOVER WRITE OPERATION '<uuid>'` for explicitly authorized
-    /// sessions with a bound local journal. It records exact commit evidence
+    /// sessions with a bound journal. It records exact commit evidence
     /// only; it never fences, replays SQL, or enables data writes or inspection.
     pub fn with_write_operation_recovery(mut self) -> Self {
         self.recover_write_operations = true;
@@ -282,7 +299,7 @@ impl ScopedReadConfig {
     }
 
     /// Allow `INSERT … VALUES` into existing tables. Only sessions with a
-    /// bound local journal may write, subject to native warehouse privileges
+    /// bound journal may write, subject to native warehouse privileges
     /// and a worker storage resolver that independently authorizes append.
     pub fn with_insert_values(mut self) -> Self {
         self.insert_values = true;
@@ -298,7 +315,7 @@ impl ScopedReadConfig {
     }
 
     /// Allow filtered DELETE against one native table in the bound warehouse.
-    /// Requires a local journal, current DELETE rights or ownership (and
+    /// Requires a bound journal, current DELETE rights or ownership (and
     /// ancestor USAGE), a request UUID, and separate worker delete storage.
     pub fn with_delete(mut self) -> Self {
         self.delete = true;
@@ -306,7 +323,7 @@ impl ScopedReadConfig {
     }
 
     /// Allow plain `CREATE INDEX … USING INVERTED` on one text column.
-    /// Requires current table ownership and ancestor USAGE, a bound local
+    /// Requires current table ownership and ancestor USAGE, a bound
     /// journal, an `erica-request-id` UUID and separate worker storage approval.
     /// Does not enable vector index creation or any other index operation.
     pub fn with_create_fts_index(mut self) -> Self {
@@ -315,7 +332,7 @@ impl ScopedReadConfig {
     }
 
     /// Enable owner-only `CALL optimize_fts_index('table', 'index')` in a scoped
-    /// warehouse. Requires its local journal, a request UUID and separate worker
+    /// warehouse. Requires its journal, a request UUID and separate worker
     /// storage authorization. Does not enable creation, dropping or vector maintenance.
     pub fn with_optimize_fts_index(mut self) -> Self {
         self.optimize_fts_index = true;
@@ -472,6 +489,7 @@ pub struct FrontendServer {
     service: SqlService,
     auth: Option<Arc<Auth>>,
     listener: TcpListener,
+    journal_owner: Option<Arc<Owner>>,
 }
 
 impl FrontendServer {
@@ -552,55 +570,59 @@ impl FrontendServer {
             !config.warehouse_grants.delete || config.warehouse_access_admin.is_some(),
             "Warehouse DELETE grants require an access administration handler"
         );
-        let has_journal_source =
-            !config.local_journals.is_empty() || config.journal_directory.is_some();
+        let local = !config.local_journals.is_empty() || config.journal_directory.is_some();
+        ensure!(
+            !local || config.postgres_journals.is_none(),
+            "Choose one scoped write journal backend"
+        );
+        let has_journal_source = local || config.postgres_journals.is_some();
         ensure!(
             !config.inspect_write_operations || has_journal_source,
-            "Write operation inspection requires a local write journal"
+            "Write operation inspection requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !config.recover_write_operations || has_journal_source,
-            "Write operation recovery requires a local write journal"
+            "Write operation recovery requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !(config.insert_values || config.insert_select) || has_journal_source,
-            "Scoped inserts require a local write journal"
+            "Scoped inserts require a local write journal or PostgreSQL journals"
         );
         ensure!(
             config.maintenance.is_empty() || has_journal_source,
-            "Scoped table maintenance requires a local write journal"
+            "Scoped table maintenance requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !config.delete || has_journal_source,
-            "Scoped DELETE requires a local write journal"
+            "Scoped DELETE requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !config.create_fts_index || has_journal_source,
-            "Scoped FTS index creation requires a local write journal"
+            "Scoped FTS index creation requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !config.optimize_fts_index || has_journal_source,
-            "Scoped FTS index optimization requires a local write journal"
+            "Scoped FTS index optimization requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !config.drop_fts_index || has_journal_source,
-            "Scoped FTS index drop requires a local write journal"
+            "Scoped FTS index drop requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !config.create_namespace || has_journal_source,
-            "Scoped namespace creation requires a local write journal"
+            "Scoped namespace creation requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !config.drop_namespace || has_journal_source,
-            "Scoped namespace deletion requires a local write journal"
+            "Scoped namespace deletion requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !config.create_view || has_journal_source,
-            "Scoped view creation requires a local write journal"
+            "Scoped view creation requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !config.drop_view || has_journal_source,
-            "Scoped view deletion requires a local write journal"
+            "Scoped view deletion requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             !config.conditional_drops
@@ -609,11 +631,11 @@ impl FrontendServer {
         );
         ensure!(
             !config.drop_table || has_journal_source,
-            "Scoped table deletion requires a local write journal"
+            "Scoped table deletion requires a local write journal or PostgreSQL journals"
         );
         ensure!(
             config.table_owner_resolver.is_none() || has_journal_source,
-            "Table ownership transfer requires a local write journal"
+            "Table ownership transfer requires a local write journal or PostgreSQL journals"
         );
         if let Some(limit) = config.create_ingest_max_bytes {
             ensure!(
@@ -622,12 +644,16 @@ impl FrontendServer {
             );
             ensure!(
                 has_journal_source,
-                "Scoped ingestion requires a local write journal"
+                "Scoped ingestion requires a local write journal or PostgreSQL journals"
             );
         }
-        let journals = LocalWriteJournals::open(config.local_journals)
-            .await?
-            .with_directory_resolver(config.journal_directory);
+        let journals = match config.postgres_journals {
+            Some(postgres) => ScopedJournals::postgres(postgres).await?,
+            None => ScopedJournals::open(config.local_journals)
+                .await?
+                .with_directory_resolver(config.journal_directory),
+        };
+        let journal_owner = journals.postgres_owner();
         let warehouses = ScopedWarehouses::new(select, recheck, journals)
             .with_admission_revisions(config.admission_revisions);
         let auth = Some(match config.login {
@@ -649,6 +675,7 @@ impl FrontendServer {
         };
         app.remote_session().await?;
         let mut frontend = Self::bind(server, app, auth, false, config.flight_bind).await?;
+        frontend.journal_owner = journal_owner;
         frontend.service.scoped_inspect_write_operations = config.inspect_write_operations;
         frontend.service.scoped_recover_write_operations = config.recover_write_operations;
         frontend.service.scoped_prepared_updates = config.prepared_updates;
@@ -761,6 +788,7 @@ impl FrontendServer {
                 .with_namespace_preview(namespace_preview),
             auth,
             listener: TcpListener::bind(flight_bind).await?,
+            journal_owner: None,
         })
     }
 
@@ -769,18 +797,27 @@ impl FrontendServer {
         self.listener.local_addr()
     }
 
-    /// Serve the stock Flight SQL protocol until the caller's shutdown future resolves.
+    /// Serve until shutdown. A scoped PostgreSQL journal owner that can no
+    /// longer prove ownership stops the listener and returns an error.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
         let incoming = futures::stream::unfold(self.listener, |listener| async {
             Some((listener.accept().await.map(|(socket, _)| socket), listener))
         });
-        self.server
+        let serving = self
+            .server
             .layer(AuthLayer(self.auth))
             .add_service(
                 FlightServiceServer::new(self.service).max_decoding_message_size(64 * 1024 * 1024),
             )
-            .serve_with_incoming_shutdown(incoming, shutdown)
-            .await?;
+            .serve_with_incoming_shutdown(incoming, shutdown);
+        if let Some(owner) = self.journal_owner {
+            tokio::select! {
+                result = serving => result?,
+                lost = owner.monitor() => return lost,
+            }
+        } else {
+            serving.await?;
+        }
         Ok(())
     }
 }
