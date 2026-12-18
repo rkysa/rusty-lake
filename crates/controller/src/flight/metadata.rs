@@ -173,10 +173,11 @@ impl SqlService {
         builder.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
         builder.append(SqlInfo::FlightSqlServerArrowVersion, "1.3");
         let scoped = self.app.is_scoped();
-        let has_journal = caller
-            .warehouse
-            .as_ref()
-            .is_some_and(|reader| reader.write_state.is_some());
+        let has_journal = self.forwards(caller)
+            || caller
+                .warehouse
+                .as_ref()
+                .is_some_and(|reader| reader.write_state.is_some());
         let can_insert = has_journal && (self.scoped_insert_values || self.scoped_insert_select);
         let can_delete = has_journal && self.scoped_delete;
         let can_maintain_tables = has_journal && !self.scoped_maintenance.is_empty();

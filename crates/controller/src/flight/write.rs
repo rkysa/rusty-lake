@@ -48,13 +48,20 @@ impl SqlService {
                 .await?;
             self.register_warehouse_search(&ctx, &scope, &statement)
                 .await?;
-            let files = self.register_file_reads(&ctx, caller, &mut statement).await?;
+            let files = self
+                .register_file_reads(&ctx, caller, &mut statement)
+                .await?;
             return Ok(ResultPlan::Query(Box::new(
                 crate::configuration::read_statement(&ctx, statement)
                     .await
                     .map_err(|e| Status::invalid_argument(e.to_string()))?,
             ))
-            .protect(self.query_read_admission(Some(scope), false, Default::default(), files)));
+            .protect(self.query_read_admission(
+                Some(scope),
+                false,
+                Default::default(),
+                files,
+            )));
         }
         let _catalog = self.namespace_gate.read().await;
         let (ctx, scope) = if self.namespace_preview {
@@ -80,8 +87,13 @@ impl SqlService {
         let (query, files) = if self.app.extensions.file_reads().is_some() {
             let mut statement = crate::catalog::names::statement(&ctx, sql)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let files = self.register_file_reads(&ctx, caller, &mut statement).await?;
-            (crate::configuration::read_statement(&ctx, statement).await, files)
+            let files = self
+                .register_file_reads(&ctx, caller, &mut statement)
+                .await?;
+            (
+                crate::configuration::read_statement(&ctx, statement).await,
+                files,
+            )
         } else {
             (crate::configuration::read_query(&ctx, sql).await, None)
         };
@@ -145,6 +157,11 @@ impl SqlService {
             drain.await?;
         }
         let request_id = client_request_id(request.metadata())?;
+        if self.forwards(&caller) {
+            return self
+                .forward_update(&command.query, request.metadata())
+                .await;
+        }
         self.dispatch_update(&command.query, request_id, caller)
             .await
     }
@@ -162,7 +179,9 @@ impl SqlService {
         let scoped = self.app.is_scoped();
         if caller.catalog_free.is_none() && self.app.extensions.file_reads().is_some() {
             if let Some(grant) = crate::authorization::storage::parse(sql)? {
-                return self.update_storage_read(caller, grant, request_id.as_deref()).await;
+                return self
+                    .update_storage_read(caller, grant, request_id.as_deref())
+                    .await;
             }
         }
         let recovery = if scoped && caller.catalog_free.is_none() {
@@ -390,6 +409,7 @@ impl SqlService {
                 ))
             }
         };
+        let metadata = request.metadata().clone();
         // The Rust Flight SQL client sends a descriptor-only first frame; ADBC
         // may attach an empty parameter schema instead. Only the former has no
         // IPC message to decode. Do not drop a payload or swallow a stream error.
@@ -430,6 +450,10 @@ impl SqlService {
         tokio::time::timeout(self.app.execution_timeout, drain)
             .await
             .map_err(|_| Status::deadline_exceeded("Prepared update input timed out"))??;
+        if self.forwards(&caller) {
+            // The owner runs the saved SQL as a statement update.
+            return self.forward_update(&sql, &metadata).await;
+        }
         self.dispatch_update(&sql, request_id, caller).await
     }
 

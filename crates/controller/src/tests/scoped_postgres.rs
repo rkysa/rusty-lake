@@ -2,6 +2,7 @@
 use super::*;
 use crate::{control::scoped_postgres::Owner, tests::postgres_tests::admin};
 use anyhow::Context;
+use std::time::Duration;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -175,5 +176,86 @@ async fn scoped_postgres_owner_loss_isolation_and_exact_recovery() -> anyhow::Re
     let state: String = supervisor.query_one("SELECT state FROM warehouse_journal.operations WHERE warehouse_uuid=$1 AND request_id=$2", &[&aid, &request]).await?.get(0);
     assert_eq!(state, "pending");
     assert_eq!(publisher.table("docs").await?.version(), version);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database named scoped_journal_test_..."]
+async fn standby_waits_points_to_the_owner_and_takes_over() -> anyhow::Result<()> {
+    use crate::control::scoped_postgres::{Ownership, Writer};
+    assert!(crate::tests::postgres_tests::database().starts_with("scoped_journal_test_"));
+    let supervisor = admin().await;
+    supervisor.batch_execute(crate::SCOPED_JOURNAL_SQL).await?;
+    let epoch = async || -> anyhow::Result<(i64, Option<String>)> {
+        let row = supervisor
+            .query_one("SELECT epoch, address FROM warehouse_journal.owner", &[])
+            .await?;
+        Ok((row.get(0), row.get(1)))
+    };
+
+    // An installation from before forwarding upgrades by adding the column.
+    supervisor
+        .batch_execute("ALTER TABLE warehouse_journal.owner DROP COLUMN address")
+        .await?;
+    assert!(Ownership::standby(admin().await, "https://a:1".into())
+        .await
+        .is_err());
+    let single = Ownership::claim(admin().await).await?;
+    let row = supervisor
+        .query_one("SELECT epoch FROM warehouse_journal.owner", &[])
+        .await?;
+    assert_eq!(row.get::<_, i64>(0), 1);
+    drop(single);
+    // The released session ends asynchronously.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while supervisor
+            .query_one(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 1)",
+                &[],
+            )
+            .await
+            .is_ok_and(|row| row.get(0))
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    supervisor
+        .batch_execute("ALTER TABLE warehouse_journal.owner ADD COLUMN address text")
+        .await?;
+
+    let client = admin().await;
+    let pid: i32 = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let first = Ownership::standby(client, "https://a:1".into()).await?;
+    assert!(first.owner().is_some());
+    assert!(matches!(first.writer().await?, Writer::Local));
+    assert_eq!(epoch().await?, (2, Some("https://a:1".into())));
+    let second = Ownership::standby(admin().await, "https://b:2".into()).await?;
+    assert!(second.owner().is_none());
+    assert!(matches!(second.writer().await?, Writer::Remote(a) if a == "https://a:1"));
+    assert!(Ownership::claim(admin().await).await.is_err());
+
+    // When the owner's session ends, it stops and the standby takes over.
+    supervisor
+        .execute("SELECT pg_terminate_backend($1)", &[&pid])
+        .await?;
+    assert!(tokio::time::timeout(Duration::from_secs(10), first.run())
+        .await?
+        .is_err());
+    let standby = second.clone();
+    let running = tokio::spawn(async move { standby.run().await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while second.owner().is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    assert!(matches!(second.writer().await?, Writer::Local));
+    assert_eq!(epoch().await?, (3, Some("https://b:2".into())));
+    assert!(!running.is_finished());
+    running.abort();
     Ok(())
 }

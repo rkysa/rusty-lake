@@ -228,6 +228,13 @@ impl ScopedWarehouses {
         .await
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
+        // A session that began on a standby gains writes after takeover.
+        let write_state = match &binding.write_state {
+            None if self.journals.postgres_owned() => {
+                self.write_state(&binding.id, &binding.catalog).await?
+            }
+            state => state.clone(),
+        };
         Ok(access
             .filter(|access| {
                 access.principal.id == binding.principal_id
@@ -240,7 +247,7 @@ impl ScopedWarehouses {
                 id: binding.id.clone(),
                 catalog: binding.catalog.clone(),
                 access: Arc::new(access),
-                write_state: binding.write_state.clone(),
+                write_state,
             }))
     }
 }

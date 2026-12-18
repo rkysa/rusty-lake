@@ -27,6 +27,134 @@ fn unavailable(_: impl std::fmt::Display) -> Status {
     Status::unavailable("Warehouse journal unavailable or ownership lost; preserve pending writes and restart the frontend")
 }
 
+/// Who executes writes for the journal database right now.
+pub(crate) enum Writer {
+    /// This frontend owns the journals.
+    Local,
+    /// Another frontend owns them and advertised this address.
+    Remote(String),
+    /// No frontend owns them, or the owner hasn't advertised an address yet.
+    Vacant,
+}
+
+/// Journal ownership held from startup, or awaited as a standby that keeps
+/// serving reads and takes over when the current owner's session ends.
+pub(crate) struct Ownership {
+    owner: std::sync::OnceLock<Arc<Owner>>,
+    standby: Option<Standby>,
+}
+
+struct Standby {
+    client: tokio::sync::Mutex<Option<Client>>,
+    address: String,
+}
+
+const TAKEOVER_INTERVAL: Duration = Duration::from_secs(2);
+
+impl Ownership {
+    /// Own the journals now or fail, as a single frontend does.
+    pub(crate) async fn claim(client: Client) -> anyhow::Result<Arc<Self>> {
+        let owner = Owner::claim(client).await?;
+        Ok(Arc::new(Self {
+            owner: owner.into(),
+            standby: None,
+        }))
+    }
+
+    /// Own the journals now if no other frontend does; otherwise wait as a
+    /// standby. Every owner records `address` so standbys can forward writes.
+    pub(crate) async fn standby(client: Client, address: String) -> anyhow::Result<Arc<Self>> {
+        let deadline = Duration::from_secs(20);
+        timeout(deadline, Owner::prepare(&client, true))
+            .await
+            .map_err(unavailable)??;
+        let ownership = Self {
+            owner: Default::default(),
+            standby: Some(Standby {
+                client: tokio::sync::Mutex::new(Some(client)),
+                address,
+            }),
+        };
+        ownership.try_take_over().await?;
+        Ok(Arc::new(ownership))
+    }
+
+    pub(crate) fn owner(&self) -> Option<Arc<Owner>> {
+        self.owner.get().cloned()
+    }
+
+    /// Take over as soon as the lock is free, then return only when
+    /// ownership is lost. Serving stops on any error.
+    pub(crate) async fn run(&self) -> anyhow::Result<()> {
+        loop {
+            if let Some(owner) = self.owner() {
+                return owner.monitor().await;
+            }
+            tokio::time::sleep(TAKEOVER_INTERVAL).await;
+            self.try_take_over().await?;
+        }
+    }
+
+    async fn try_take_over(&self) -> anyhow::Result<()> {
+        let Some(standby) = &self.standby else {
+            return Ok(());
+        };
+        let deadline = Duration::from_secs(20);
+        let mut slot = standby.client.lock().await;
+        let Some(client) = slot.as_ref() else {
+            return Ok(());
+        };
+        // An error after the lock is taken must end serving: this session
+        // could hold the lock without having recorded a new epoch.
+        let epoch = timeout(deadline, Owner::acquire(client, Some(&standby.address)))
+            .await
+            .map_err(unavailable)??;
+        if let Some(epoch) = epoch {
+            let client = slot.take().expect("standby client");
+            let _ = self
+                .owner
+                .set(Arc::new(Owner::new(client, epoch, deadline)));
+        }
+        Ok(())
+    }
+
+    /// The frontend that executes writes now. A stale address is possible
+    /// right after a takeover; callers retry only when nothing was sent.
+    pub(crate) async fn writer(&self) -> Result<Writer, Status> {
+        if self.owner.get().is_some() {
+            return Ok(Writer::Local);
+        }
+        let Some(standby) = &self.standby else {
+            return Ok(Writer::Vacant);
+        };
+        let slot = timeout(Duration::from_secs(5), standby.client.lock())
+            .await
+            .map_err(unavailable)?;
+        let Some(client) = slot.as_ref() else {
+            // Ownership was just taken by this frontend.
+            return Ok(Writer::Local);
+        };
+        let row = timeout(
+            Duration::from_secs(5),
+            client.query_one(
+                "SELECT address, EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+                AND classid=$1::int::oid AND objid=1 AND objsubid=2 AND granted)
+            FROM warehouse_journal.owner WHERE singleton AND version = 1",
+                &[&LOCK_CLASS],
+            ),
+        )
+        .await
+        .map_err(unavailable)?
+        .map_err(unavailable)?;
+        let address: Option<String> = row.try_get(0).map_err(unavailable)?;
+        let held: bool = row.try_get(1).map_err(unavailable)?;
+        Ok(match address {
+            Some(address) if held && address != standby.address => Writer::Remote(address),
+            _ => Writer::Vacant,
+        })
+    }
+}
+
 impl Owner {
     pub(crate) async fn claim(client: Client) -> anyhow::Result<Arc<Self>> {
         Self::claim_with_timeout(client, Duration::from_secs(20)).await
@@ -36,17 +164,27 @@ impl Owner {
         client: Client,
         deadline: Duration,
     ) -> anyhow::Result<Arc<Self>> {
-        let epoch = timeout(deadline, Self::initialize(&client))
-            .await
-            .map_err(unavailable)??;
-        Ok(Arc::new(Self {
+        let epoch = timeout(deadline, async {
+            Self::prepare(&client, false).await?;
+            Self::acquire(&client, None).await
+        })
+        .await
+        .map_err(unavailable)??;
+        let epoch = epoch.ok_or_else(|| {
+            anyhow::anyhow!("Warehouse journals already owned by another frontend")
+        })?;
+        Ok(Arc::new(Self::new(client, epoch, deadline)))
+    }
+
+    fn new(client: Client, epoch: i64, deadline: Duration) -> Self {
+        Self {
             client: tokio::sync::Mutex::new(Some(client)),
             epoch,
             deadline,
-        }))
+        }
     }
 
-    async fn initialize(client: &Client) -> anyhow::Result<i64> {
+    async fn prepare(client: &Client, advertise: bool) -> anyhow::Result<()> {
         client
             .batch_execute(
                 "SET search_path = pg_catalog; SET synchronous_commit = on;
@@ -67,24 +205,58 @@ impl Owner {
             ready,
             "Durable warehouse journal or permissions unavailable"
         );
+        if advertise {
+            let ready: bool = client
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_attribute WHERE attname = 'address'
+                    AND attrelid = 'warehouse_journal.owner'::regclass AND NOT attisdropped)
+                    AND has_column_privilege('warehouse_journal.owner','address','SELECT')
+                    AND has_column_privilege('warehouse_journal.owner','address','UPDATE')",
+                    &[],
+                )
+                .await
+                .map_err(unavailable)?
+                .get(0);
+            ensure!(
+                ready,
+                "Write forwarding needs the journal owner address column and its privileges"
+            );
+        }
+        Ok(())
+    }
+
+    /// Take the session lock if it is free and start a new epoch.
+    async fn acquire(client: &Client, address: Option<&str>) -> anyhow::Result<Option<i64>> {
         let owned: bool = client
             .query_one("SELECT pg_try_advisory_lock($1, 1)", &[&LOCK_CLASS])
             .await
             .map_err(unavailable)?
             .get(0);
-        ensure!(
-            owned,
-            "Warehouse journals already owned by another frontend"
-        );
-        let epoch = client
-            .query_one(
-                "UPDATE warehouse_journal.owner SET epoch = epoch + 1
-            WHERE singleton AND version = 1 RETURNING epoch",
-                &[],
-            )
-            .await
-            .map_err(unavailable)?;
-        Ok(epoch.try_get(0).map_err(unavailable)?)
+        if !owned {
+            return Ok(None);
+        }
+        let epoch = match address {
+            None => {
+                client
+                    .query_one(
+                        "UPDATE warehouse_journal.owner SET epoch = epoch + 1
+                    WHERE singleton AND version = 1 RETURNING epoch",
+                        &[],
+                    )
+                    .await
+            }
+            Some(address) => {
+                client
+                    .query_one(
+                        "UPDATE warehouse_journal.owner SET epoch = epoch + 1, address = $1
+                    WHERE singleton AND version = 1 RETURNING epoch",
+                        &[&address],
+                    )
+                    .await
+            }
+        }
+        .map_err(unavailable)?;
+        Ok(Some(epoch.try_get(0).map_err(unavailable)?))
     }
 
     /// Bound the wait for the wire response as well as database execution.

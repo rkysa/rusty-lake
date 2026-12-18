@@ -3,7 +3,9 @@ CREATE SCHEMA warehouse_journal;
 CREATE TABLE warehouse_journal.owner (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     version integer NOT NULL CHECK (version = 1),
-    epoch bigint NOT NULL DEFAULT 0 CHECK (epoch >= 0)
+    epoch bigint NOT NULL DEFAULT 0 CHECK (epoch >= 0),
+    -- Flight endpoint of the current owner, recorded only with write forwarding.
+    address text
 );
 INSERT INTO warehouse_journal.owner(version) VALUES (1);
 
