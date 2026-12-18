@@ -31,7 +31,7 @@ impl Auth {
         let id = caller
             .session
             .ok_or_else(|| Status::unauthenticated("Managed login required"))?;
-        self.live_session(&id)?
+        self.local_session(&id)?
             .credential
             .managed_stamp()
             .ok_or_else(|| Status::permission_denied("Managed login required"))
@@ -54,12 +54,12 @@ impl Auth {
         let Users::Managed(accounts, _) = &self.users else {
             return Err(denied());
         };
-        let session = self.live_session(&caller.session.ok_or_else(denied)?)?;
+        let session = self.local_session(&caller.session.ok_or_else(denied)?)?;
         let stamp = session.credential.managed_stamp().ok_or_else(denied)?;
         if !accounts.is_admin(stamp).await? {
             return Err(denied());
         }
-        self.live_session(&caller.session.ok_or_else(denied)?)?;
+        self.local_session(&caller.session.ok_or_else(denied)?)?;
         Ok(accounts)
     }
 

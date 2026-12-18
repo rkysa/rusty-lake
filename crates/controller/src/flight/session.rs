@@ -36,7 +36,7 @@ impl SqlService {
         })
     }
 
-    pub(super) fn close_session(
+    pub(super) async fn close_session(
         &self,
         request: Request<Action>,
     ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
@@ -49,7 +49,7 @@ impl SqlService {
         let owner = Caller::of(&request)
             .session
             .ok_or_else(|| Status::unauthenticated("No Flight SQL session to close"))?;
-        auth.close(&owner)?;
+        auth.close(&owner).await?;
         self.purge_session_handles(owner)?;
         let result = arrow_flight::Result {
             body: CloseSessionResult {

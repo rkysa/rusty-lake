@@ -71,6 +71,8 @@ mod scoped_fts_index;
 mod scoped_fts_optimize;
 #[path = "result_ticket/scoped_insert_grants.rs"]
 mod scoped_insert_grants;
+#[path = "result_ticket/shared_sessions.rs"]
+mod shared_sessions;
 #[path = "result_ticket/table_owner_transfer.rs"]
 mod table_owner_transfer;
 

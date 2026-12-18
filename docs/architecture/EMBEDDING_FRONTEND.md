@@ -65,6 +65,17 @@ Clients send one `x-rusty-lake-warehouse` header (`controller::WAREHOUSE_HEADER`
 
 Before each authenticated RPC, the server calls `recheck` with the verified caller and warehouse ID saved at login. Return `Ok(Some(ScopedReadAccess))` with the same account UUID and current effective grants and roles for that warehouse. `Ok(None)` or a changed UUID invalidates the session; renewed access requires a new login. An error or five-second timeout returns `UNAVAILABLE` without invalidating the session. This check does not cancel already admitted requests or streams.
 
+### Share sessions across frontends
+
+By default, each frontend keeps its login sessions in memory, so a client must reconnect to the same frontend. To let several frontends behind one load balancer accept the same token, pass a `controller::SessionStore` to `config.with_shared_sessions(store)`. The store saves an opaque, non-secret record under the SHA-256 hash of each token. It never sees the token itself.
+
+- Each authenticated RPC reads the record. After a logout on any frontend, the token stops working on all of them.
+- A frontend that has not seen the token rebuilds the session from the record. It calls `select` for the saved warehouse ID and requires the same account UUID, then runs the usual `recheck` and credential checks.
+- Store errors and five-second timeouts return `UNAVAILABLE`. The frontend never falls back to its own copy.
+- The store may delete a record once its expiry has passed.
+
+Prepared statements, result tickets, and the session limit stay per frontend. `CloseSession` drops only the handles on the frontend that receives it; the others reject their handles at the next request.
+
 SQL and metadata use the same native ownership rules: each ancestor namespace requires ownership or `USAGE`, and the table requires ownership or `SELECT`. The host supplies role membership and effective grants keyed by native resource UUIDs. Unowned legacy resources are not exposed. Prepared reads and issued tickets are checked again; a catalog change or loss of previously visible access requires resubmitting the query.
 
 `config.with_prepared_updates()` opts in to parameter-free prepared `INSERT` and filtered `DELETE`. Enable the corresponding direct write separately. Preparation checks the current warehouse, journal, destination privileges, and any native SELECT sources without issuing a write. Only SQL is retained in the session-owned handle. Execution repeats normal direct-write admission, including source privileges and request-ID replay checks. Keep the original request UUID when retrying. This does not enable prepared DDL, placeholders, or nonempty Arrow parameter bindings.
