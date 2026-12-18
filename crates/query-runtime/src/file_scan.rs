@@ -47,6 +47,13 @@ pub trait FileScanResolver: Send + Sync + 'static {
 pub trait FileScanAdmission: Send + Sync {
     /// The query service holds the returned guard until execution ends or is dropped.
     async fn admit(&self, scans: &[FileScan]) -> anyhow::Result<Box<dyn Send>>;
+
+    /// Choose the ID of a new scan before schema discovery. A host can encode
+    /// routing data in it, such as which service will answer its storage
+    /// requests. IDs must be unique and not nil. The default is a random UUID.
+    fn scan_id(&self) -> Uuid {
+        Uuid::new_v4()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -62,6 +69,12 @@ impl FileScan {
             id: Uuid::new_v4(),
             object,
         }
+    }
+
+    /// A scan with a host-chosen ID. See [`FileScanAdmission::scan_id`].
+    pub fn with_id(scope: Uuid, id: Uuid, object: StorageObject) -> anyhow::Result<Self> {
+        anyhow::ensure!(!id.is_nil(), "File scan IDs must not be nil");
+        Ok(Self { scope, id, object })
     }
 
     pub fn scope(&self) -> Uuid {
@@ -249,7 +262,11 @@ mod tests {
         let scope = Uuid::new_v4();
         let first = FileScan::new(scope, object.clone());
         let second = FileScan::new(scope, object.clone());
-        let other = FileScan::new(Uuid::new_v4(), object);
+        let other = FileScan::new(Uuid::new_v4(), object.clone());
+        let chosen = FileScan::with_id(scope, Uuid::new_v4(), object.clone()).unwrap();
+        let path = Path::parse(chosen.path()).unwrap();
+        assert_eq!(FileScan::from_path(&path).unwrap(), chosen);
+        assert!(FileScan::with_id(scope, Uuid::nil(), object).is_err());
         assert_ne!(first.path(), second.path());
         assert_ne!(first.path(), other.path());
         let path = Path::parse(first.path()).unwrap();
