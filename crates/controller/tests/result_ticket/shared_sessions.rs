@@ -6,7 +6,7 @@ use controller::SessionStore;
 use super::*;
 
 #[derive(Default)]
-struct SharedSessions(Mutex<HashMap<[u8; 32], Vec<u8>>>);
+pub(super) struct SharedSessions(Mutex<HashMap<[u8; 32], Vec<u8>>>);
 
 #[tonic::async_trait]
 impl SessionStore for SharedSessions {

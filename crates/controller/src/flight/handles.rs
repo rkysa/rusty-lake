@@ -237,7 +237,10 @@ impl SqlService {
             && self.scoped_prepared_updates
             && super::prepared_scoped::is_update(&query.query)?
         {
-            self.validate_prepared_dml(&caller, &query.query).await?;
+            // A standby leaves validation to the owner at execution.
+            if !self.forwards(&caller) {
+                self.validate_prepared_dml(&caller, &query.query).await?;
+            }
             ResultPlan::Update(query.query.clone())
         } else if self.app.is_scoped() {
             self.plan(&query.query, &caller).await?

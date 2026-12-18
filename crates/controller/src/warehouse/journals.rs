@@ -10,7 +10,7 @@ use lance::LanceCatalog;
 use tokio::sync::{Mutex, OnceCell};
 
 use super::valid_warehouse_id;
-use crate::control::{scoped_postgres::Owner, writes::WriteLanes, Control, Journal};
+use crate::control::{scoped_postgres::Ownership, writes::WriteLanes, Control, Journal};
 
 pub(crate) type JournalIdentity =
     dyn Fn(&str, &LanceCatalog) -> anyhow::Result<uuid::Uuid> + Send + Sync;
@@ -75,7 +75,7 @@ impl WarehouseWrite {
 pub(crate) struct ScopedJournals {
     bindings: Arc<Mutex<BTreeMap<String, Binding>>>,
     directory: Option<Box<JournalDirectory>>,
-    postgres: Option<(Arc<Owner>, Box<JournalIdentity>)>,
+    postgres: Option<(Arc<Ownership>, Box<JournalIdentity>)>,
 }
 
 impl ScopedJournals {
@@ -115,16 +115,34 @@ impl ScopedJournals {
         })
     }
 
-    pub(crate) async fn postgres((client, resolve): PostgresJournals) -> anyhow::Result<Self> {
+    /// Open PostgreSQL journals. With a standby address, wait for ownership
+    /// instead of failing when another frontend holds it.
+    pub(crate) async fn postgres(
+        (client, resolve): PostgresJournals,
+        standby_address: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let ownership = match standby_address {
+            Some(address) => Ownership::standby(client, address).await?,
+            None => Ownership::claim(client).await?,
+        };
         Ok(Self {
             bindings: Default::default(),
             directory: None,
-            postgres: Some((Owner::claim(client).await?, resolve)),
+            postgres: Some((ownership, resolve)),
         })
     }
 
-    pub(crate) fn postgres_owner(&self) -> Option<Arc<Owner>> {
-        self.postgres.as_ref().map(|(owner, _)| owner.clone())
+    pub(crate) fn postgres_ownership(&self) -> Option<Arc<Ownership>> {
+        self.postgres
+            .as_ref()
+            .map(|(ownership, _)| ownership.clone())
+    }
+
+    /// PostgreSQL journals that this frontend owns now.
+    pub(super) fn postgres_owned(&self) -> bool {
+        self.postgres
+            .as_ref()
+            .is_some_and(|(ownership, _)| ownership.owner().is_some())
     }
 
     pub(crate) fn with_directory_resolver(
@@ -143,7 +161,11 @@ impl ScopedJournals {
         let existing = matching(&*self.bindings.lock().await, id, catalog)?;
         let state = match (existing, &self.postgres) {
             (Some(state), _) => state,
-            (None, Some((owner, resolve))) => {
+            (None, Some((ownership, resolve))) => {
+                // A standby stays read-only until it takes over.
+                let Some(owner) = ownership.owner() else {
+                    return Ok(None);
+                };
                 let uuid = resolve(id, catalog)?;
                 let generation = catalog.scoped_snapshot().await?.generation().to_owned();
                 let control = owner

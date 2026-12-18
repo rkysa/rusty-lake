@@ -24,6 +24,10 @@ impl SqlService {
         if self.namespace_preview {
             self.stamp(&caller)?;
         }
+        if self.app.is_scoped() && self.app.max_upload_bytes > 0 && self.forwards(&caller) {
+            let metadata = request.metadata().clone();
+            return self.forward_ingest(&metadata, request.into_inner()).await;
+        }
         self.ingest_stream(command, request_id, caller, request.into_inner())
             .await
     }

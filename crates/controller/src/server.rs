@@ -11,7 +11,7 @@ use crate::{
     auth::{Auth, AuthLayer, ScopedIdentityProvider, SessionLimits},
     authorization::warehouse_sql::WarehouseGrantOptions,
     configuration::{App, FixedWarehouse},
-    control::{scoped_postgres::Owner, Control, Journal, Postgres},
+    control::{scoped_postgres::Ownership, Control, Journal, Postgres},
     flight::SqlService,
     warehouse::{
         journals::{JournalConfig, JournalDirectory, PostgresJournals, ScopedJournals},
@@ -136,6 +136,7 @@ pub struct ScopedReadConfig {
     warehouse_grants: WarehouseGrantOptions,
     file_reads: Option<Arc<dyn query_runtime::FileScanResolver>>,
     shared_sessions: Option<Arc<dyn crate::SessionStore>>,
+    write_forwarding: Option<WriteForwarding>,
     login: ScopedLogin,
     pub tls: FrontendTls,
     pub scheduler: String,
@@ -207,6 +208,7 @@ impl ScopedReadConfig {
             warehouse_grants: WarehouseGrantOptions::default(),
             file_reads: None,
             shared_sessions: None,
+            write_forwarding: None,
             login,
             tls,
             scheduler: defaults.scheduler,
@@ -450,6 +452,20 @@ impl ScopedReadConfig {
         self
     }
 
+    /// Let several frontends share PostgreSQL journals. One owns them and
+    /// runs writes; the others serve reads, forward warehouse writes to the
+    /// owner over TLS, and take over when the owner's database session ends.
+    /// `address` is this frontend's `https://` Flight endpoint as other
+    /// frontends reach it; `ca_pem` verifies their certificates. Requires
+    /// PostgreSQL journals with the owner `address` column and shared sessions.
+    pub fn with_write_forwarding(mut self, address: impl Into<String>, ca_pem: Vec<u8>) -> Self {
+        self.write_forwarding = Some(WriteForwarding {
+            address: address.into(),
+            ca_pem,
+        });
+        self
+    }
+
     /// Allow explicitly selected catalog-free SQL updates on the same listener.
     /// Requires delegated identity; a password-file configuration fails startup.
     pub fn with_catalog_free_sql(mut self, handler: impl crate::CatalogFreeSql) -> Self {
@@ -492,6 +508,11 @@ impl ScopedReadConfig {
     }
 }
 
+struct WriteForwarding {
+    address: String,
+    ca_pem: Vec<u8>,
+}
+
 /// A bound Flight SQL server. A fixed warehouse holds a write-control owner.
 /// Dropping the server before serving releases its listener and state.
 pub struct FrontendServer {
@@ -499,7 +520,7 @@ pub struct FrontendServer {
     service: SqlService,
     auth: Option<Arc<Auth>>,
     listener: TcpListener,
-    journal_owner: Option<Arc<Owner>>,
+    journal_ownership: Option<Arc<Ownership>>,
 }
 
 impl FrontendServer {
@@ -657,13 +678,34 @@ impl FrontendServer {
                 "Scoped ingestion requires a local write journal or PostgreSQL journals"
             );
         }
+        let forwarding = match config.write_forwarding {
+            Some(forwarding) => {
+                ensure!(
+                    config.postgres_journals.is_some() && config.shared_sessions.is_some(),
+                    "Write forwarding requires PostgreSQL journals and shared sessions"
+                );
+                let uri: tonic::transport::Uri = forwarding
+                    .address
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid write forwarding address"))?;
+                ensure!(
+                    uri.scheme_str() == Some("https") && uri.host().is_some(),
+                    "Write forwarding address must be an https:// URI"
+                );
+                let tls = tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(forwarding.ca_pem));
+                Some((forwarding.address, tls))
+            }
+            None => None,
+        };
+        let standby_address = forwarding.as_ref().map(|(address, _)| address.clone());
         let journals = match config.postgres_journals {
-            Some(postgres) => ScopedJournals::postgres(postgres).await?,
+            Some(postgres) => ScopedJournals::postgres(postgres, standby_address).await?,
             None => ScopedJournals::open(config.local_journals)
                 .await?
                 .with_directory_resolver(config.journal_directory),
         };
-        let journal_owner = journals.postgres_owner();
+        let journal_ownership = journals.postgres_ownership();
         let warehouses = ScopedWarehouses::new(select, recheck, journals)
             .with_admission_revisions(config.admission_revisions);
         let auth = Some(match config.login {
@@ -691,7 +733,13 @@ impl FrontendServer {
         };
         app.remote_session().await?;
         let mut frontend = Self::bind(server, app, auth, false, config.flight_bind).await?;
-        frontend.journal_owner = journal_owner;
+        if let (Some((_, tls)), Some(ownership)) = (forwarding, &journal_ownership) {
+            frontend.service.forwarding = Some(Arc::new(crate::flight::Forwarding::new(
+                ownership.clone(),
+                tls,
+            )));
+        }
+        frontend.journal_ownership = journal_ownership;
         frontend.service.scoped_inspect_write_operations = config.inspect_write_operations;
         frontend.service.scoped_recover_write_operations = config.recover_write_operations;
         frontend.service.scoped_prepared_updates = config.prepared_updates;
@@ -804,7 +852,7 @@ impl FrontendServer {
                 .with_namespace_preview(namespace_preview),
             auth,
             listener: TcpListener::bind(flight_bind).await?,
-            journal_owner: None,
+            journal_ownership: None,
         })
     }
 
@@ -814,7 +862,8 @@ impl FrontendServer {
     }
 
     /// Serve until shutdown. A scoped PostgreSQL journal owner that can no
-    /// longer prove ownership stops the listener and returns an error.
+    /// longer prove ownership stops the listener and returns an error. A
+    /// standby takes over when the lock is free.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
         let incoming = futures::stream::unfold(self.listener, |listener| async {
             Some((listener.accept().await.map(|(socket, _)| socket), listener))
@@ -826,10 +875,10 @@ impl FrontendServer {
                 FlightServiceServer::new(self.service).max_decoding_message_size(64 * 1024 * 1024),
             )
             .serve_with_incoming_shutdown(incoming, shutdown);
-        if let Some(owner) = self.journal_owner {
+        if let Some(ownership) = self.journal_ownership {
             tokio::select! {
                 result = serving => result?,
-                lost = owner.monitor() => return lost,
+                lost = ownership.run() => return lost,
             }
         } else {
             serving.await?;

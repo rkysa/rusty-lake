@@ -5,6 +5,8 @@
 //! The trait implementation lives here; handler bodies are grouped into child
 //! modules by concern (`handles`, `write`, `ingest`, `metadata`).
 mod extension_access;
+mod forward;
+pub(crate) use forward::Forwarding;
 mod file_reads;
 mod handles;
 mod ingest;
@@ -78,6 +80,7 @@ pub(crate) struct SqlService {
     pub(crate) owner_kinds: std::collections::BTreeSet<lance::OwnedObjectKind>,
     pub(crate) warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
     pub(crate) warehouse_grants: WarehouseGrantOptions,
+    pub(crate) forwarding: Option<Arc<forward::Forwarding>>,
     auth: Option<Arc<Auth>>,
     namespace_preview: bool,
     pub(super) tickets: Arc<Mutex<HashMap<String, Handle>>>,
@@ -111,6 +114,7 @@ impl SqlService {
             owner_kinds: Default::default(),
             warehouse_access_admin: None,
             warehouse_grants: WarehouseGrantOptions::default(),
+            forwarding: None,
             auth: None,
             namespace_preview: false,
             tickets: Default::default(),

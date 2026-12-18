@@ -94,13 +94,30 @@ Choose one backend before serving writes. Both are optional. Neither turns on a 
 
 Give each warehouse a separate directory and have `select` return a clone of the same `Arc<LanceCatalog>` for an enrolled ID while the frontend is running. Across restarts the journal must reopen with the same warehouse ID, catalog root, and manifest generation. Stock startup cannot use a scoped journal. The directory lock protects against another process opening the same directory, not against owners on separate hosts.
 
-**PostgreSQL.** For a new installation without persistent frontend storage, install [`controller::SCOPED_JOURNAL_SQL`](../../crates/controller/src/control/scoped_journal.sql) once in a transaction using a migration role. Grant the serving role only `USAGE` on `warehouse_journal`, `SELECT` on its three tables, `INSERT` on `bindings` and `operations`, `UPDATE (epoch)` on `owner`, and `UPDATE (payload)` on `operations`. Protect database access and backups: the journal retains exact SQL and request identities. This is separate from the stock server's `--control-database`.
+**PostgreSQL.** For a new installation without persistent frontend storage, install [`controller::SCOPED_JOURNAL_SQL`](../../crates/controller/src/control/scoped_journal.sql) once in a transaction using a migration role. Grant the serving role only `USAGE` on `warehouse_journal`, `SELECT` on its three tables, `INSERT` on `bindings` and `operations`, `UPDATE (epoch)` on `owner`, and `UPDATE (payload)` on `operations`. With [write forwarding](#forward-writes-from-standby-frontends), also grant `UPDATE (address)` on `owner`. Protect database access and backups: the journal retains exact SQL and request identities. This is separate from the stock server's `--control-database`.
 
 Call `config.with_postgres_write_journals(client, resolve)` instead of the local methods. Supply a dedicated, direct `tokio_postgres::Client` to a durable primary, verify TLS over the network and drive the connection future. `resolve(&str, &LanceCatalog)` must promptly return the stable, non-nil `uuid::Uuid` for the **authorized** warehouse and catalog, or an error. Reuse the same catalog `Arc` while running. The first selection binds the UUID, warehouse ID, catalog root and creation generation; a mismatch fails login. Request IDs are unique within a warehouse, not across warehouses.
 
-Use one frontend per journal database. It holds a session advisory lock, checks that lock and its ownership epoch in every journal transaction, and stops serving if its ownership probe fails. Do not use transaction pooling, reconnect the session, or promote a replica that may have lost acknowledged commits. A new owner does not fence old workers. Stop old processes and verify quiescence before replacement. An unacknowledged admission never permits dispatch, but can leave a pending record. Database commits and object publication are separate; never clear a barrier by deleting records or rerunning SQL.
+Without write forwarding, use one frontend per journal database; a second frontend fails at startup. The owner holds a session advisory lock, checks that lock and its ownership epoch in every journal transaction, and stops serving if its ownership probe fails. Do not use transaction pooling, reconnect the session, or promote a replica that may have lost acknowledged commits. A new owner does not fence old workers. Stop old processes and verify quiescence before replacement. An unacknowledged admission never permits dispatch, but can leave a pending record. Database commits and object publication are separate; never clear a barrier by deleting records or rerunning SQL.
 
 When opened, a journal can confirm a pending append, filtered `DELETE`, or a table, namespace, or view creation or drop by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. A drop also binds the original object's identity. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
+
+### Forward writes from standby frontends
+
+To run several frontends against one journal database, enable PostgreSQL journals and [shared sessions](#share-sessions-across-frontends), then call `config.with_write_forwarding(address, ca_pem)` on each frontend. `address` is that frontend's own `https://` Flight endpoint as the other frontends reach it, and its certificate must be valid for that host. `ca_pem` verifies the other frontends' certificates. Startup fails if either requirement is missing or the owner table has no `address` column.
+
+- The first frontend to take the session lock owns the journals and records its address and a new epoch. The others start as standbys, serve reads, and check the lock every two seconds.
+- A standby forwards warehouse `StatementUpdate`, prepared updates and ingestion uploads to the owner with the caller's token and `erica-request-id`. The owner rebuilds the session from the shared store and applies its usual authorization, journal and request-identity checks, so retrying with the same request ID runs the write once. Results and errors return unchanged.
+- A forwarded update is retried for up to 30 seconds only when nothing ran: no owner is recorded, the owner cannot be reached, or the request reached another standby. An upload is never replayed; a client stream error cancels the forwarded call. Catalog-free SQL and reads are never forwarded.
+- When the owner's database session ends, the owner stops serving and a standby takes over. Its existing sessions gain the journal on their next request. Takeover follows the rules above: stop old processes and their workers before relying on a new owner.
+- Recovery statements are updates, so standbys forward them. `SHOW WRITE OPERATIONS` is a query and runs only on the owner; on a standby it fails because the session has no journal.
+
+To upgrade an existing journal database, run this as the migration role before enabling forwarding. Frontends without forwarding ignore the column.
+
+```sql
+ALTER TABLE warehouse_journal.owner ADD COLUMN address text;
+GRANT UPDATE (address) ON warehouse_journal.owner TO serving_role;
+```
 
 ### Opt in to write-journal inspection
 
