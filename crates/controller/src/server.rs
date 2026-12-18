@@ -135,6 +135,7 @@ pub struct ScopedReadConfig {
     warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
     warehouse_grants: WarehouseGrantOptions,
     file_reads: Option<Arc<dyn query_runtime::FileScanResolver>>,
+    shared_sessions: Option<Arc<dyn crate::SessionStore>>,
     login: ScopedLogin,
     pub tls: FrontendTls,
     pub scheduler: String,
@@ -205,6 +206,7 @@ impl ScopedReadConfig {
             warehouse_access_admin: None,
             warehouse_grants: WarehouseGrantOptions::default(),
             file_reads: None,
+            shared_sessions: None,
             login,
             tls,
             scheduler: defaults.scheduler,
@@ -440,6 +442,14 @@ impl ScopedReadConfig {
         self
     }
 
+    /// Keep login sessions in a store shared by several frontends, so a client
+    /// can reach any of them with the same token. Without a store, sessions
+    /// stay in this frontend's memory.
+    pub fn with_shared_sessions(mut self, store: Arc<dyn crate::SessionStore>) -> Self {
+        self.shared_sessions = Some(store);
+        self
+    }
+
     /// Allow explicitly selected catalog-free SQL updates on the same listener.
     /// Requires delegated identity; a password-file configuration fails startup.
     pub fn with_catalog_free_sql(mut self, handler: impl crate::CatalogFreeSql) -> Self {
@@ -657,10 +667,16 @@ impl FrontendServer {
         let warehouses = ScopedWarehouses::new(select, recheck, journals)
             .with_admission_revisions(config.admission_revisions);
         let auth = Some(match config.login {
-            ScopedLogin::PasswordFile(path) => Auth::load_scoped(&path, limits, warehouses)?,
-            ScopedLogin::Delegated(provider) => {
-                Auth::scoped_with_identity(limits, provider, warehouses, config.catalog_free_sql)?
+            ScopedLogin::PasswordFile(path) => {
+                Auth::load_scoped(&path, limits, warehouses, config.shared_sessions)?
             }
+            ScopedLogin::Delegated(provider) => Auth::scoped_with_identity(
+                limits,
+                provider,
+                warehouses,
+                config.catalog_free_sql,
+                config.shared_sessions,
+            )?,
         });
         let mut extensions = QueryExtensions::default().with_execution(execution);
         if let Some(resolver) = config.file_reads {

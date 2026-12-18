@@ -186,7 +186,7 @@ impl FlightSqlService for SqlService {
         request: Request<arrow_flight::Action>,
     ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
         if request.get_ref().r#type == session::CLOSE_SESSION {
-            return self.close_session(request);
+            return self.close_session(request).await;
         }
         Caller::of(&request).reject_catalog_free()?;
         Err(Status::invalid_argument(format!(

@@ -46,6 +46,25 @@ pub(crate) struct WarehouseBinding {
     write_state: Option<Arc<WarehouseWrite>>,
 }
 
+/// The parts of a binding that another frontend needs to rebuild it.
+pub(crate) struct SavedBinding {
+    pub(crate) id: String,
+    pub(crate) principal_id: Uuid,
+    pub(crate) ownership_subject: Uuid,
+    pub(crate) admission_revision: Option<Uuid>,
+}
+
+impl WarehouseBinding {
+    pub(crate) fn saved(&self) -> SavedBinding {
+        SavedBinding {
+            id: self.id.to_string(),
+            principal_id: self.principal_id,
+            ownership_subject: self.ownership_subject,
+            admission_revision: self.admission_revision,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct WarehouseReader {
     pub(crate) id: Arc<str>,
@@ -101,21 +120,9 @@ impl ScopedWarehouses {
             return Err(invalid());
         }
         let unavailable = || Status::unavailable("Warehouse catalog unavailable");
-        let (catalog, principal_id) = tokio::time::timeout(
-            AUTHORIZATION_TIMEOUT,
-            (self.select)(
-                ExtensionCaller(Some(principal.clone())),
-                requested.to_owned(),
-            ),
-        )
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())?
-        .filter(|(_, principal_id)| verified_id.is_none_or(|id| *principal_id == id))
-        .ok_or_else(|| Status::permission_denied("Warehouse access denied"))?;
-        if !catalog.has_explicit_storage_scope() {
-            return Err(unavailable());
-        }
+        let (catalog, principal_id) = self
+            .catalog(principal.clone(), requested, verified_id)
+            .await?;
         let (admission_revision, ownership_subject) = if self.admission_revisions {
             let access = tokio::time::timeout(
                 AUTHORIZATION_TIMEOUT,
@@ -136,13 +143,7 @@ impl ScopedWarehouses {
         } else {
             (None, principal_id)
         };
-        let write_state = tokio::time::timeout(
-            AUTHORIZATION_TIMEOUT,
-            self.journals.select(requested, &catalog),
-        )
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())?;
+        let write_state = self.write_state(requested, &catalog).await?;
         Ok(WarehouseBinding {
             id: requested.into(),
             catalog,
@@ -151,6 +152,67 @@ impl ScopedWarehouses {
             admission_revision,
             write_state,
         })
+    }
+
+    /// Rebuild a binding saved by another frontend. The catalog must still
+    /// resolve to the same account; callers then recheck access as usual.
+    pub(crate) async fn restore(
+        &self,
+        principal: Arc<str>,
+        saved: SavedBinding,
+    ) -> Result<WarehouseBinding, Status> {
+        if !valid_warehouse_id(&saved.id) {
+            return Err(Status::permission_denied("Warehouse access denied"));
+        }
+        let (catalog, principal_id) = self
+            .catalog(principal, &saved.id, Some(saved.principal_id))
+            .await?;
+        let write_state = self.write_state(&saved.id, &catalog).await?;
+        Ok(WarehouseBinding {
+            id: saved.id.into(),
+            catalog,
+            principal_id,
+            ownership_subject: saved.ownership_subject,
+            admission_revision: saved.admission_revision,
+            write_state,
+        })
+    }
+
+    async fn catalog(
+        &self,
+        principal: Arc<str>,
+        requested: &str,
+        expected: Option<Uuid>,
+    ) -> Result<(Arc<LanceCatalog>, Uuid), Status> {
+        let unavailable = || Status::unavailable("Warehouse catalog unavailable");
+        let (catalog, principal_id) = tokio::time::timeout(
+            AUTHORIZATION_TIMEOUT,
+            (self.select)(ExtensionCaller(Some(principal)), requested.to_owned()),
+        )
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?
+        .filter(|(_, principal_id)| expected.is_none_or(|id| *principal_id == id))
+        .ok_or_else(|| Status::permission_denied("Warehouse access denied"))?;
+        if !catalog.has_explicit_storage_scope() {
+            return Err(unavailable());
+        }
+        Ok((catalog, principal_id))
+    }
+
+    async fn write_state(
+        &self,
+        requested: &str,
+        catalog: &Arc<LanceCatalog>,
+    ) -> Result<Option<Arc<WarehouseWrite>>, Status> {
+        let unavailable = || Status::unavailable("Warehouse catalog unavailable");
+        tokio::time::timeout(
+            AUTHORIZATION_TIMEOUT,
+            self.journals.select(requested, catalog),
+        )
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())
     }
 
     pub(crate) async fn recheck(

@@ -5,6 +5,8 @@ mod administration;
 mod identity;
 mod middleware;
 pub(crate) mod password;
+mod record;
+mod store;
 
 #[cfg(test)]
 mod tests;
@@ -14,7 +16,7 @@ use std::{
     future::Future,
     path::Path,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use base64::{
@@ -38,6 +40,7 @@ pub use identity::{IdentityProvider, VerifiedIdentity, VersionedIdentityProvider
 pub(crate) use middleware::AuthLayer;
 pub(crate) use password::valid_username;
 pub use password::MAX_PASSWORD;
+pub use store::SessionStore;
 
 pub(crate) struct SessionLimits {
     pub(crate) ttl: Duration,
@@ -140,34 +143,39 @@ pub(crate) struct Auth {
     users: Users,
     dummy: password::Verifier,
     warehouses: Option<ScopedWarehouses>,
+    // With a shared store this holds the sessions used on this frontend, and
+    // the store decides whether each one is still signed in.
     sessions: Mutex<HashMap<[u8; 32], Session>>,
+    shared: Option<Arc<dyn SessionStore>>,
     password_checks: Arc<tokio::sync::Semaphore>,
     limits: SessionLimits,
 }
 
 impl Auth {
     pub(crate) fn load(path: &Path, limits: SessionLimits) -> anyhow::Result<Arc<Self>> {
-        Self::load_file(path, limits, None)
+        Self::load_file(path, limits, None, None)
     }
 
     pub(crate) fn load_scoped(
         path: &Path,
         limits: SessionLimits,
         warehouses: ScopedWarehouses,
+        shared: Option<Arc<dyn SessionStore>>,
     ) -> anyhow::Result<Arc<Self>> {
-        Self::load_file(path, limits, Some(warehouses))
+        Self::load_file(path, limits, Some(warehouses), shared)
     }
 
     fn load_file(
         path: &Path,
         limits: SessionLimits,
         warehouses: Option<ScopedWarehouses>,
+        shared: Option<Arc<dyn SessionStore>>,
     ) -> anyhow::Result<Arc<Self>> {
         let users = password::load(path)?
             .into_iter()
             .map(|(name, secret)| (name, Arc::new(secret)))
             .collect();
-        Self::configured(Users::File(users), limits, warehouses)
+        Self::configured(Users::File(users), limits, warehouses, shared)
     }
 
     pub(crate) fn scoped_with_identity(
@@ -175,6 +183,7 @@ impl Auth {
         provider: ScopedIdentityProvider,
         warehouses: ScopedWarehouses,
         catalog_free: Option<Arc<dyn crate::CatalogFreeSql>>,
+        shared: Option<Arc<dyn SessionStore>>,
     ) -> anyhow::Result<Arc<Self>> {
         Self::configured(
             Users::ScopedIdentity {
@@ -183,6 +192,7 @@ impl Auth {
             },
             limits,
             Some(warehouses),
+            shared,
         )
     }
 
@@ -208,19 +218,21 @@ impl Auth {
     }
 
     fn new(users: Users, limits: SessionLimits) -> anyhow::Result<Arc<Self>> {
-        Self::configured(users, limits, None)
+        Self::configured(users, limits, None, None)
     }
 
     fn configured(
         users: Users,
         limits: SessionLimits,
         warehouses: Option<ScopedWarehouses>,
+        shared: Option<Arc<dyn SessionStore>>,
     ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             users,
             dummy: password::Verifier::derive(b"not a user credential")?,
             warehouses,
             sessions: Default::default(),
+            shared,
             password_checks: Arc::new(tokio::sync::Semaphore::new(limits.max_password_checks)),
             limits,
         }))
@@ -351,14 +363,39 @@ impl Auth {
             .parse()
             .map_err(|_| Status::internal("Cannot encode login session"))?;
         header.set_sensitive(true);
-        let mut sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| Status::internal("Session registry unavailable"))?;
+        let id: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let session = Session {
+            principal,
+            credential,
+            scope,
+            expires: Instant::now() + self.limits.ttl,
+        };
+        let record = self
+            .shared
+            .is_some()
+            .then(|| record::encode(&session, SystemTime::now() + self.limits.ttl));
+        self.remember(id, session, true)?;
+        if let (Some(shared), Some((record, expires_at))) = (&self.shared, record) {
+            let saved = store_call(shared.insert(id, record, expires_at)).await;
+            if !matches!(saved, Ok(true)) {
+                self.forget(&id)?;
+                saved?;
+                return Err(Status::internal("Cannot create unique login session"));
+            }
+        }
+        Ok(header)
+    }
+
+    // Add a session to this frontend's map, within its capacity.
+    fn remember(&self, id: [u8; 32], session: Session, new: bool) -> Result<(), Status> {
+        let mut sessions = self.sessions.lock().map_err(registry_unavailable)?;
         let now = Instant::now();
         sessions.retain(|_, session| session.expires > now);
+        if !new && sessions.contains_key(&id) {
+            return Ok(());
+        }
         if sessions.len() >= self.limits.max_sessions {
-            if let SessionCredential::Versioned(current) = credential {
+            if let SessionCredential::Versioned(current) = session.credential {
                 // Do not probe the provider for unrelated users. Even if the
                 // currentness check raced a change, never remove newer stamps.
                 sessions.retain(|_, session| {
@@ -373,25 +410,27 @@ impl Auth {
                 "Too many active login sessions; close unused connections or wait for them to expire",
             ));
         }
-        let id = Sha256::digest(token.as_bytes()).into();
         match sessions.entry(id) {
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Session {
-                principal,
-                credential,
-                scope,
-                expires: now + self.limits.ttl,
-            }),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(session),
             std::collections::hash_map::Entry::Occupied(_) => {
                 return Err(Status::internal("Cannot create unique login session"));
             }
         };
-        Ok(header)
+        Ok(())
     }
 
-    pub(crate) fn close(&self, id: &[u8; 32]) -> Result<(), Status> {
+    pub(crate) async fn close(&self, id: &[u8; 32]) -> Result<(), Status> {
+        self.forget(id)?;
+        if let Some(shared) = &self.shared {
+            store_call(shared.remove(*id)).await?;
+        }
+        Ok(())
+    }
+
+    fn forget(&self, id: &[u8; 32]) -> Result<(), Status> {
         self.sessions
             .lock()
-            .map_err(|_| Status::internal("Session registry unavailable"))?
+            .map_err(registry_unavailable)?
             .remove(id);
         Ok(())
     }
@@ -477,13 +516,13 @@ impl Auth {
     }
 
     pub(crate) async fn recheck_session(&self, id: [u8; 32]) -> Result<Caller, Status> {
-        let before = self.live_session(&id)?;
+        let before = self.live_session(&id).await?;
         let (warehouse, catalog_free) = match &before.scope {
             SessionScope::Fixed => (None, None),
             SessionScope::Warehouse(binding) => {
                 let warehouses = self.warehouses.as_ref().ok_or_else(expired)?;
                 let Some(reader) = warehouses.recheck(before.principal, binding).await? else {
-                    self.close(&id)?;
+                    self.close(&id).await?;
                     return Err(Status::permission_denied("Warehouse access denied"));
                 };
                 (Some(reader), None)
@@ -492,7 +531,7 @@ impl Auth {
                 if !crate::catalog_free::authorized(self.catalog_free_handler()?, *principal)
                     .await?
                 {
-                    self.close(&id)?;
+                    self.close(&id).await?;
                     return Err(crate::catalog_free::denied());
                 }
                 (None, Some(*principal))
@@ -500,11 +539,11 @@ impl Auth {
         };
         // Check the original stamp after async scope checks, not a new one.
         if !self.is_current(before.credential).await? {
-            self.close(&id)?;
+            self.close(&id).await?;
             return Err(expired());
         }
         // Logout or expiration may have happened during an async check.
-        let session = self.live_session(&id)?;
+        let session = self.local_session(&id)?;
         Ok(Caller {
             principal: Some(session.principal),
             session: Some(id),
@@ -523,7 +562,30 @@ impl Auth {
         }
     }
 
-    fn live_session(&self, id: &[u8; 32]) -> Result<Session, Status> {
+    // With a shared store, the store decides whether the session is signed in.
+    // A session from another frontend is rebuilt here and checked like a new
+    // login; the caller then rechecks its credential and warehouse access.
+    async fn live_session(&self, id: &[u8; 32]) -> Result<Session, Status> {
+        let Some(shared) = &self.shared else {
+            return self.local_session(id);
+        };
+        let Some(saved) = store_call(shared.get(*id)).await? else {
+            self.forget(id)?;
+            return Err(expired());
+        };
+        if let Ok(session) = self.local_session(id) {
+            return Ok(session);
+        }
+        // Boxed: rebuilding a warehouse binding nests deeply inside the
+        // middleware future.
+        let session = Box::pin(record::decode(&saved, self.warehouses.as_ref()))
+            .await?
+            .ok_or_else(expired)?;
+        self.remember(*id, session.clone(), false)?;
+        Ok(session)
+    }
+
+    fn local_session(&self, id: &[u8; 32]) -> Result<Session, Status> {
         self.sessions
             .lock()
             .map_err(registry_unavailable)?
@@ -549,6 +611,14 @@ async fn provider_call<T>(work: impl Future<Output = anyhow::Result<T>>) -> Resu
         .await
         .map_err(|_| provider_unavailable())?
         .map_err(|_| provider_unavailable())
+}
+
+async fn store_call<T>(work: impl Future<Output = anyhow::Result<T>>) -> Result<T, Status> {
+    let unavailable = || Status::unavailable("Session store unavailable");
+    tokio::time::timeout(Duration::from_secs(5), work)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())
 }
 
 fn identity_principal(id: uuid::Uuid) -> Arc<str> {
