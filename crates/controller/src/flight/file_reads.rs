@@ -115,7 +115,7 @@ impl SqlService {
                     FileFormat::Csv => &mut csv,
                     FileFormat::Parquet => &mut parquet,
                 };
-                let scan = FileScan::new(scope, object.clone());
+                let scan = new_scan(self.file_scan_admission(), scope, object.clone())?;
                 let provider = scan
                     .table(ctx, format, resolver.clone())
                     .await
@@ -198,6 +198,17 @@ impl SqlService {
         }
         Ok(())
     }
+}
+
+/// The distributed admission, when present, chooses the ID so it can route the
+/// scan's storage requests.
+fn new_scan(
+    admission: Option<&dyn FileScanAdmission>,
+    scope: Uuid,
+    object: StorageObject,
+) -> Result<FileScan, Status> {
+    let id = admission.map_or_else(Uuid::new_v4, |admission| admission.scan_id());
+    FileScan::with_id(scope, id, object).map_err(|_| Status::internal("Invalid exact-file scan ID"))
 }
 
 pub(super) fn managed_bucket(root: &str, bucket: &str) -> bool {
@@ -372,5 +383,29 @@ mod tests {
         ] {
             assert!(requested(sql).is_err(), "{sql}");
         }
+    }
+
+    struct Ids(Uuid);
+
+    #[tonic::async_trait]
+    impl FileScanAdmission for Ids {
+        async fn admit(&self, _: &[FileScan]) -> anyhow::Result<Box<dyn Send>> {
+            Ok(Box::new(()))
+        }
+        fn scan_id(&self) -> Uuid {
+            self.0
+        }
+    }
+
+    #[test]
+    fn the_admission_chooses_new_scan_ids() {
+        let object: StorageObject = "s3://sales-raw/ids.csv".parse().unwrap();
+        let scope = Uuid::new_v4();
+        let chosen = Uuid::new_v4();
+        let scan = new_scan(Some(&Ids(chosen)), scope, object.clone()).unwrap();
+        assert_eq!((scan.scope(), scan.id()), (scope, chosen));
+        assert!(new_scan(Some(&Ids(Uuid::nil())), scope, object.clone()).is_err());
+        let first = new_scan(None, scope, object.clone()).unwrap();
+        assert_ne!(first.id(), new_scan(None, scope, object).unwrap().id());
     }
 }
