@@ -864,17 +864,47 @@ impl FrontendServer {
     /// Serve until shutdown. A scoped PostgreSQL journal owner that can no
     /// longer prove ownership stops the listener and returns an error. A
     /// standby takes over when the lock is free.
+    ///
+    /// On shutdown the journal owner first stops admitting writes (they get a
+    /// retryable UNAVAILABLE) and waits, at most the execution timeout plus
+    /// [`WRITE_DRAIN_MARGIN`], for running writes to record their outcome.
+    /// Then it stops serving, waiting at most [`CONNECTION_DRAIN`] for open
+    /// requests, and returns, which releases journal ownership. Allow
+    /// `execution timeout + 30 s` for termination.
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
         let incoming = futures::stream::unfold(self.listener, |listener| async {
             Some((listener.accept().await.map(|(socket, _)| socket), listener))
         });
+        let drain_limit = self.service.app.execution_timeout + WRITE_DRAIN_MARGIN;
+        let ownership = self.journal_ownership.clone();
+        let (drained, stopping) = tokio::sync::oneshot::channel();
+        let graceful = async move {
+            shutdown.await;
+            if let Some(ownership) = &ownership {
+                if !ownership.drain(drain_limit).await {
+                    eprintln!("Shutdown: running writes did not finish; the next journal owner settles them");
+                }
+            }
+            let _ = drained.send(());
+        };
         let serving = self
             .server
             .layer(AuthLayer(self.auth))
             .add_service(
                 FlightServiceServer::new(self.service).max_decoding_message_size(64 * 1024 * 1024),
             )
-            .serve_with_incoming_shutdown(incoming, shutdown);
+            .serve_with_incoming_shutdown(incoming, graceful);
+        // Open connections may outlive the drain; stop waiting for them.
+        let serving = async {
+            tokio::pin!(serving);
+            tokio::select! {
+                result = &mut serving => return result,
+                Ok(()) = stopping => {}
+            }
+            tokio::time::timeout(CONNECTION_DRAIN, serving)
+                .await
+                .unwrap_or(Ok(()))
+        };
         if let Some(ownership) = self.journal_ownership {
             tokio::select! {
                 result = serving => result?,
@@ -886,6 +916,11 @@ impl FrontendServer {
         Ok(())
     }
 }
+
+/// Time beyond the execution timeout for a running write to record its outcome.
+pub const WRITE_DRAIN_MARGIN: Duration = Duration::from_secs(20);
+/// Longest wait for open requests after writes have drained.
+pub const CONNECTION_DRAIN: Duration = Duration::from_secs(5);
 
 fn session_limits(
     ttl_seconds: u32,

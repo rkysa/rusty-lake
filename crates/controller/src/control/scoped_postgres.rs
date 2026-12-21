@@ -14,6 +14,9 @@ pub(crate) struct Owner {
     client: tokio::sync::Mutex<Option<Client>>,
     epoch: i64,
     deadline: Duration,
+    /// The journal schema can record that a write can never publish.
+    fencing: bool,
+    live: Arc<crate::control::live_writes::LiveWrites>,
 }
 
 pub(crate) struct PgJournal {
@@ -47,6 +50,7 @@ pub(crate) struct Ownership {
 struct Standby {
     client: tokio::sync::Mutex<Option<Client>>,
     address: String,
+    fencing: bool,
 }
 
 const TAKEOVER_INTERVAL: Duration = Duration::from_secs(2);
@@ -65,7 +69,7 @@ impl Ownership {
     /// standby. Every owner records `address` so standbys can forward writes.
     pub(crate) async fn standby(client: Client, address: String) -> anyhow::Result<Arc<Self>> {
         let deadline = Duration::from_secs(20);
-        timeout(deadline, Owner::prepare(&client, true))
+        let fencing = timeout(deadline, Owner::prepare(&client, true))
             .await
             .map_err(unavailable)??;
         let ownership = Self {
@@ -73,6 +77,7 @@ impl Ownership {
             standby: Some(Standby {
                 client: tokio::sync::Mutex::new(Some(client)),
                 address,
+                fencing,
             }),
         };
         ownership.try_take_over().await?;
@@ -81,6 +86,15 @@ impl Ownership {
 
     pub(crate) fn owner(&self) -> Option<Arc<Owner>> {
         self.owner.get().cloned()
+    }
+
+    /// Stop admitting writes and wait up to `limit` for the running ones
+    /// to record their outcome. Returns whether they all finished.
+    pub(crate) async fn drain(&self, limit: Duration) -> bool {
+        match self.owner() {
+            Some(owner) => owner.drain(limit).await,
+            None => true,
+        }
     }
 
     /// Take over as soon as the lock is free, then return only when
@@ -111,9 +125,12 @@ impl Ownership {
             .map_err(unavailable)??;
         if let Some(epoch) = epoch {
             let client = slot.take().expect("standby client");
-            let _ = self
-                .owner
-                .set(Arc::new(Owner::new(client, epoch, deadline)));
+            let _ = self.owner.set(Arc::new(Owner::new(
+                client,
+                epoch,
+                deadline,
+                standby.fencing,
+            )));
         }
         Ok(())
     }
@@ -164,27 +181,31 @@ impl Owner {
         client: Client,
         deadline: Duration,
     ) -> anyhow::Result<Arc<Self>> {
-        let epoch = timeout(deadline, async {
-            Self::prepare(&client, false).await?;
-            Self::acquire(&client, None).await
+        let (fencing, epoch) = timeout(deadline, async {
+            let fencing = Self::prepare(&client, false).await?;
+            anyhow::Ok((fencing, Self::acquire(&client, None).await?))
         })
         .await
         .map_err(unavailable)??;
         let epoch = epoch.ok_or_else(|| {
             anyhow::anyhow!("Warehouse journals already owned by another frontend")
         })?;
-        Ok(Arc::new(Self::new(client, epoch, deadline)))
+        Ok(Arc::new(Self::new(client, epoch, deadline, fencing)))
     }
 
-    fn new(client: Client, epoch: i64, deadline: Duration) -> Self {
+    fn new(client: Client, epoch: i64, deadline: Duration, fencing: bool) -> Self {
         Self {
             client: tokio::sync::Mutex::new(Some(client)),
             epoch,
             deadline,
+            fencing,
+            live: Default::default(),
         }
     }
 
-    async fn prepare(client: &Client, advertise: bool) -> anyhow::Result<()> {
+    /// Check the schema and privileges. Returns whether the optional
+    /// fencing upgrade ([`crate::SCOPED_JOURNAL_FENCING_SQL`]) is installed.
+    async fn prepare(client: &Client, advertise: bool) -> anyhow::Result<bool> {
         client
             .batch_execute(
                 "SET search_path = pg_catalog; SET synchronous_commit = on;
@@ -222,7 +243,16 @@ impl Owner {
                 "Write forwarding needs the journal owner address column and its privileges"
             );
         }
-        Ok(())
+        let fencing = client
+            .query_one(
+                "SELECT EXISTS (SELECT FROM pg_constraint WHERE conname = 'operations_receipt'
+                AND conrelid = 'warehouse_journal.operations'::regclass AND convalidated)",
+                &[],
+            )
+            .await
+            .map_err(unavailable)?
+            .get(0);
+        Ok(fencing)
     }
 
     /// Take the session lock if it is free and start a new epoch.
@@ -287,6 +317,11 @@ impl Owner {
                 Err(unavailable(error))
             }
         }
+    }
+
+    /// Stop admitting writes; wait up to `limit` for the running ones.
+    pub(crate) async fn drain(&self, limit: Duration) -> bool {
+        self.live.drain(limit).await
     }
 
     /// End serving on lost ownership even when no write arrives. This probe
@@ -374,7 +409,7 @@ impl PgJournal {
             ..Default::default()
         };
         Journal::validate_record(&binding, id, op).map_err(unavailable)?;
-        if op.state == "fenced"
+        if (op.state == "fenced" && scoped_fence_path(op).is_none())
             || op
                 .owner
                 .as_deref()
@@ -468,8 +503,11 @@ impl PgJournal {
         self.decode(row.ok_or_else(|| Status::not_found("Unknown write operation"))?)
     }
 
-    pub(super) async fn insert(&self, op: Operation) -> Result<Operation, Status> {
+    pub(super) async fn insert(&self, mut op: Operation) -> Result<Operation, Status> {
         self.validate(&op.id, &op)?;
+        // Live before the pending record is visible, so it is never settled
+        // while it runs. Refused once shutdown has begun.
+        let lease = self.owner.live.lease(&op.id)?;
         let payload = serde_json::to_value(&op).map_err(unavailable)?;
         let global = matches!(
             op.intent.kind,
@@ -507,10 +545,17 @@ impl PgJournal {
             Ok(())
         })
         .await?;
+        op.lease = Some(Arc::new(lease));
         Ok(op)
     }
 
     pub(crate) async fn committed(&self, id: &str, rows: i64) -> Result<(), Status> {
+        self.record(id, "committed", Some(rows)).await
+    }
+
+    /// Record a pending operation's outcome once. Repeating the same outcome
+    /// is accepted; a different one is refused.
+    async fn record(&self, id: &str, state: &str, rows: Option<i64>) -> Result<(), Status> {
         self.transaction(async |tx| {
             let row = tx
                 .query_opt(
@@ -523,8 +568,8 @@ impl PgJournal {
                 .ok_or_else(|| Status::not_found("Unknown write operation"))?;
             let mut op = self.decode(row)?;
             if op.state == "pending" {
-                op.state = "committed".into();
-                op.rows = Some(rows);
+                op.state = state.into();
+                op.rows = rows;
                 self.validate(id, &op)?;
                 let payload = serde_json::to_value(op).map_err(unavailable)?;
                 let changed = tx
@@ -538,7 +583,7 @@ impl PgJournal {
                 if changed != 1 {
                     return Err(recovery_unavailable());
                 }
-            } else if op.rows != Some(rows) {
+            } else if op.state != state || op.rows != rows {
                 return Err(Status::failed_precondition(
                     "Terminal write outcome cannot be changed",
                 ));
@@ -560,12 +605,68 @@ impl PgJournal {
             .iter()
             .filter(|op| key.is_none_or(|key| key == &op.key))
         {
-            if let Some(rows) = scoped_committed_rows(&snapshot, op).await {
-                self.committed(&op.id, i64::try_from(rows).map_err(unavailable)?)
-                    .await?;
-            }
+            self.settle(&snapshot, op).await?;
         }
         Ok(())
+    }
+
+    /// Record a pending operation's outcome from durable evidence: committed
+    /// if its commit exists, or fenced once its writer is gone and the only
+    /// slot it could publish is provably closed to it. Otherwise it stays
+    /// pending and keeps its barrier.
+    async fn settle(
+        &self,
+        snapshot: &lance::ScopedCatalogSnapshot,
+        op: &Operation,
+    ) -> Result<(), Status> {
+        let committed = async || match scoped_committed_rows(snapshot, op).await {
+            Some(rows) => Ok(Some(i64::try_from(rows).map_err(unavailable)?)),
+            None => Ok::<_, Status>(None),
+        };
+        if let Some(rows) = committed().await? {
+            return self.committed(&op.id, rows).await;
+        }
+        if !self.owner.fencing || self.owner.live.is_live(&op.id) {
+            return Ok(());
+        }
+        let Some(path) = scoped_fence_path(op) else {
+            return Ok(());
+        };
+        // Storage errors prove nothing; the barrier stays until a later try.
+        // Boxed: the storage future is deep and this runs inside request handlers.
+        let fence: futures::future::BoxFuture<'_, _> =
+            Box::pin(snapshot.fence_table_write(&path, &op.intent));
+        match fence.await {
+            Ok(lance::WriteResolution::Fenced) => self.record(&op.id, "fenced", None).await,
+            Ok(_) | Err(_) => match committed().await? {
+                Some(rows) => self.committed(&op.id, rows).await,
+                None => Ok(()),
+            },
+        }
+    }
+
+    /// Refuse new writes once shutdown has begun.
+    pub(crate) fn admitting(&self) -> Result<(), Status> {
+        self.owner.live.admitting()
+    }
+
+    /// The operation for `request`, after any live write of it here ends.
+    pub(crate) async fn finished_request(
+        &self,
+        request: &str,
+    ) -> Result<Option<Operation>, Status> {
+        let op = self.request(request).await?;
+        let Some(finished) = op
+            .as_ref()
+            .filter(|op| op.state == "pending")
+            .and_then(|op| self.owner.live.finished(&op.id))
+        else {
+            return Ok(op);
+        };
+        finished.await;
+        let key = op.expect("pending operation").key;
+        self.reconcile(Some(&key)).await?;
+        self.request(request).await
     }
 
     pub(super) async fn proof(&self, id: &str) -> Result<Option<i64>, Status> {
@@ -574,9 +675,19 @@ impl PgJournal {
     }
 
     pub(crate) async fn recover(&self, id: &str) -> Result<Operation, Status> {
-        if let Some(rows) = self.proof(id).await? {
-            self.committed(id, rows).await?;
+        let op = self.operation(id).await?;
+        if op.state == "pending" {
+            let snapshot = self
+                .scope
+                .snapshot()
+                .await
+                .ok_or_else(recovery_unresolved)?;
+            self.settle(&snapshot, &op).await?;
         }
-        self.operation(id).await
+        let op = self.operation(id).await?;
+        if op.state == "pending" {
+            return Err(recovery_unresolved());
+        }
+        Ok(op)
     }
 }

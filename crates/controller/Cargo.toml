@@ -35,4 +35,6 @@ tempfile.workspace = true
 url = "2"
 
 [dev-dependencies]
+# Hooks only act when ERICA_INDEX_TEST_CONTROL is set; never in service builds.
+lance = { workspace = true, features = ["recovery-test-hooks"] }
 tokio = { workspace = true, features = ["process"] }

@@ -11,7 +11,7 @@ async fn standby_forwards_writes_and_takes_over() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(90), check()).await?
 }
 
-async fn postgres() -> Result<tokio_postgres::Client> {
+pub(super) async fn postgres() -> Result<tokio_postgres::Client> {
     let database = std::env::var("ERICA_TEST_CONTROL_DATABASE")?;
     ensure!(database.starts_with("scoped_journal_test_"));
     let mut config = tokio_postgres::Config::new();
@@ -26,7 +26,65 @@ async fn postgres() -> Result<tokio_postgres::Client> {
     Ok(client)
 }
 
-fn free_port() -> Result<u16> {
+/// One of several frontends sharing PostgreSQL journals, sessions and a catalog.
+pub(super) struct Frontend<'a> {
+    pub tls: &'a FrontendTls,
+    pub ca: &'a [u8],
+    pub scheduler_port: u16,
+    pub execution: &'a ExecutionExtensions,
+    pub store: &'a Arc<dyn SessionStore>,
+    pub warehouse: Uuid,
+    pub catalog: &'a Arc<LanceCatalog>,
+}
+
+impl Frontend<'_> {
+    /// Start a frontend with its own journal session, forwarding to the owner.
+    pub async fn start(&self, client: tokio_postgres::Client, port: u16) -> Result<FrontendServer> {
+        let warehouse = self.warehouse;
+        let mut config = ScopedReadConfig::new_with_identity_provider(
+            FrontendTls {
+                cert: self.tls.cert.clone(),
+                key: self.tls.key.clone(),
+            },
+            TestIdentity,
+        )
+        .with_shared_sessions(self.store.clone())
+        .with_postgres_write_journals(client, move |_, _| Ok(warehouse))
+        .with_insert_values()
+        .with_prepared_updates()
+        .with_create_ingest(64 * 1024)
+        .with_write_forwarding(format!("https://localhost:{port}"), self.ca.to_vec());
+        config.scheduler = format!("df://127.0.0.1:{}", self.scheduler_port);
+        config.flight_bind = ([127, 0, 0, 1], port).into();
+        let catalog = self.catalog.clone();
+        FrontendServer::start_scoped_reads(
+            config,
+            self.execution.clone(),
+            move |caller: ExtensionCaller, requested: String| {
+                let id = match caller.principal() {
+                    Some(p) if p == format!("account:{ALICE_ID}") => Some(ALICE_ID),
+                    Some(p) if p == format!("account:{BOB_ID}") => Some(BOB_ID),
+                    _ => None,
+                };
+                let result = id
+                    .filter(|_| requested == "a")
+                    .map(|id| (catalog.clone(), id));
+                async move { Ok(result) }
+            },
+            |caller: ExtensionCaller, _| {
+                let id = if caller.principal() == Some(&format!("account:{BOB_ID}")) {
+                    BOB_ID
+                } else {
+                    ALICE_ID
+                };
+                async move { Ok(Some(ScopedReadAccess::new(id))) }
+            },
+        )
+        .await
+    }
+}
+
+pub(super) fn free_port() -> Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
@@ -82,45 +140,16 @@ async fn check() -> Result<()> {
         let port = free_port()?;
         let address = format!("https://localhost:{port}");
         addresses.push(address.clone());
-        let mut config = ScopedReadConfig::new_with_identity_provider(
-            FrontendTls {
-                cert: tls.cert.clone(),
-                key: tls.key.clone(),
-            },
-            TestIdentity,
-        )
-        .with_shared_sessions(store.clone())
-        .with_postgres_write_journals(client, move |_, _| Ok(warehouse))
-        .with_insert_values()
-        .with_prepared_updates()
-        .with_create_ingest(64 * 1024)
-        .with_write_forwarding(address, ca.clone());
-        config.scheduler = format!("df://127.0.0.1:{scheduler_port}");
-        config.flight_bind = ([127, 0, 0, 1], port).into();
-        let catalog = catalog.clone();
-        let frontend = FrontendServer::start_scoped_reads(
-            config,
-            execution.clone(),
-            move |caller: ExtensionCaller, requested: String| {
-                let id = match caller.principal() {
-                    Some(p) if p == format!("account:{ALICE_ID}") => Some(ALICE_ID),
-                    Some(p) if p == format!("account:{BOB_ID}") => Some(BOB_ID),
-                    _ => None,
-                };
-                let result = id
-                    .filter(|_| requested == "a")
-                    .map(|id| (catalog.clone(), id));
-                async move { Ok(result) }
-            },
-            |caller: ExtensionCaller, _| {
-                let id = if caller.principal() == Some(&format!("account:{BOB_ID}")) {
-                    BOB_ID
-                } else {
-                    ALICE_ID
-                };
-                async move { Ok(Some(ScopedReadAccess::new(id))) }
-            },
-        )
+        let frontend = Frontend {
+            tls: &tls,
+            ca: &ca,
+            scheduler_port,
+            execution: &execution,
+            store: &store,
+            warehouse,
+            catalog: &catalog,
+        }
+        .start(client, port)
         .await?;
         endpoints.push(endpoint(&frontend, ca.clone())?);
         services.spawn(frontend.serve(std::future::pending()));

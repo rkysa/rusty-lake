@@ -49,6 +49,9 @@ pub(crate) struct Operation {
     pub table_owner_transfer: Option<TableOwnerTransfer>,
     pub state: String,
     pub rows: Option<i64>,
+    /// Marks the write as running in this frontend; never persisted.
+    #[serde(skip)]
+    pub(crate) lease: Option<Arc<super::live_writes::WriteLease>>,
 }
 
 impl Operation {
@@ -93,6 +96,7 @@ impl Operation {
             table_owner_transfer: None,
             state: "pending".into(),
             rows: None,
+            lease: None,
         };
         match effect {
             Some(BoundCatalogEffect::Drop(DroppedObject::View(id))) => op.dropped_view = Some(id),
@@ -286,6 +290,22 @@ impl ScopedRecovery {
             .await
             .ok()
             .filter(|snapshot| snapshot.generation() == self.identity.catalog_generation)
+    }
+}
+
+/// The table whose next version an unpublished append or filtered delete
+/// would take, when its barrier may be settled by claiming that version.
+/// Catalog changes, drops, index and maintenance work and owner transfers
+/// settle only from commit evidence.
+fn scoped_fence_path(op: &Operation) -> Option<ObjectPath> {
+    if op.table_owner_transfer.is_some() || op.dropped_object().is_some() {
+        return None;
+    }
+    let [catalog, schema, table] = &op.key;
+    match op.intent.kind {
+        lance::WriteKind::Dml => Some(lance::resolved_path(catalog, schema, table)),
+        lance::WriteKind::ScopedDelete => Some(scoped_delete_target(&op.key, &op.sql)?.path),
+        _ => None,
     }
 }
 
@@ -533,7 +553,6 @@ impl Journal {
         ) {
             anyhow::ensure!(
                 scoped.is_some()
-                    && op.state != "fenced"
                     && (op.intent.kind == lance::WriteKind::ScopedDelete
                         || op.rows.unwrap_or(0) == 0)
                     && valid_scoped_dataset_request(

@@ -6,6 +6,7 @@
 //! modules by concern (`handles`, `write`, `ingest`, `metadata`).
 mod extension_access;
 mod forward;
+pub(crate) use forward::nothing_ran;
 pub(crate) use forward::Forwarding;
 mod file_reads;
 mod handles;

@@ -108,7 +108,12 @@ fn not_owner(status: &Status) -> bool {
 }
 
 fn not_owner_status() -> Status {
-    let mut status = Status::unavailable("Write reached a standby frontend; retry");
+    nothing_ran("Write reached a standby frontend; retry")
+}
+
+/// Retryable: nothing ran here. A forwarding frontend retries on its own.
+pub(crate) fn nothing_ran(message: &str) -> Status {
+    let mut status = Status::unavailable(message);
     status
         .metadata_mut()
         .insert(NOT_OWNER, tonic::metadata::MetadataValue::from_static("1"));

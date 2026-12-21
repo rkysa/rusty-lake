@@ -65,7 +65,7 @@ implementation dispatches into responsibility-specific modules.
 ### `crates/server/src/`
 
 `main.rs` delegates to `cli.rs`. This package owns CLI arguments, terminal I/O,
-and Ctrl+C shutdown, and uses `controller` for serving and operator actions.
+and Ctrl+C or SIGTERM shutdown, and uses `controller` for serving and operator actions.
 
 ### `crates/lance/src/`
 

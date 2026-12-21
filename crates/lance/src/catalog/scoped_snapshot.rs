@@ -35,7 +35,7 @@ use crate::{
         resolve_scoped_fts_drop, resolve_scoped_fts_index, resolve_scoped_fts_optimization,
         ScopedCatalogOperation,
     },
-    FtsTable, LanceTable, WriteIntent, WriteKind, WriteOptions,
+    FtsTable, LanceTable, WriteIntent, WriteKind, WriteOptions, WriteResolution,
 };
 
 #[cfg(test)]
@@ -1019,18 +1019,61 @@ impl ScopedCatalogSnapshot {
         resolve_scoped_fts_drop(&dataset, intent, name).await
     }
 
-    async fn load_commit_target(
+    /// Settle a table write whose writer is gone, without replaying it. Its
+    /// commit could only ever publish `read_version + 1` (fixed slot, no
+    /// retries). Claim that slot with an empty tagged Append, then read it
+    /// back: our fence or another transaction there means `Fenced`. The
+    /// write's own commit, a replaced table, a catalog change or unreadable
+    /// history stays `Unresolved`; check commit evidence again after that.
+    pub async fn fence_table_write(
         &self,
         table: &[String],
         intent: &WriteIntent,
-    ) -> Result<Option<lance_sdk::Dataset>> {
+    ) -> Result<WriteResolution> {
+        if matches!(
+            intent.kind,
+            WriteKind::Catalog | WriteKind::ScopedAbsentDrop
+        ) || uuid::Uuid::parse_str(&intent.mutation_id).is_err()
+        {
+            return Ok(WriteResolution::Unresolved);
+        }
+        let Some(location) = self.commit_location(table, intent)? else {
+            return Ok(WriteResolution::Unresolved);
+        };
+        let latest = self.load_registered_table(table).await?;
+        if crate::recovery::creation_transaction(&latest).await? != intent.creation_transaction {
+            return Ok(WriteResolution::Unresolved);
+        }
+        if latest.version_id() == intent.read_version {
+            let storage = self
+                .catalog
+                .storage
+                .as_ref()
+                .ok_or_else(|| invalid("Expected scoped catalog"))?;
+            let builder = storage.configure(DatasetBuilder::from_uri(&location));
+            // Losing the race is fine; the slot read below is the outcome.
+            let _ = crate::recovery::claim_slot(builder, &location, intent).await;
+        }
+        let latest = self.load_registered_table(table).await?;
+        crate::recovery::closed_slot(&latest, intent).await
+    }
+
+    fn commit_location(&self, table: &[String], intent: &WriteIntent) -> Result<Option<String>> {
         let Some(relative) = self.locations.get(table) else {
             return Ok(None);
         };
         let location = self.catalog.resolve_relative_location(relative)?;
         // Local table snapshots can use either path spelling. This compares
         // strings only; do not try opening or resolving the journal's URI.
-        if strip_file_scheme(&location) != strip_file_scheme(&intent.uri) {
+        Ok((strip_file_scheme(&location) == strip_file_scheme(&intent.uri)).then_some(location))
+    }
+
+    async fn load_commit_target(
+        &self,
+        table: &[String],
+        intent: &WriteIntent,
+    ) -> Result<Option<lance_sdk::Dataset>> {
+        if self.commit_location(table, intent)?.is_none() {
             return Ok(None);
         }
         Ok(Some(self.load_registered_table(table).await?))

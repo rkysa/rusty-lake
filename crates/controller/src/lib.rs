@@ -39,3 +39,6 @@ pub use warehouse::WAREHOUSE_HEADER;
 /// Initial schema for a fresh, dedicated scoped-journal installation. Apply
 /// once with a migration login, never as part of serving frontend startup.
 pub const SCOPED_JOURNAL_SQL: &str = include_str!("control/scoped_journal.sql");
+/// Optional upgrade after [`SCOPED_JOURNAL_SQL`]: lets the journal owner settle
+/// a write whose writer is gone and that provably never published.
+pub const SCOPED_JOURNAL_FENCING_SQL: &str = include_str!("control/scoped_journal_fencing.sql");

@@ -98,9 +98,9 @@ Give each warehouse a separate directory and have `select` return a clone of the
 
 Call `config.with_postgres_write_journals(client, resolve)` instead of the local methods. Supply a dedicated, direct `tokio_postgres::Client` to a durable primary, verify TLS over the network and drive the connection future. `resolve(&str, &LanceCatalog)` must promptly return the stable, non-nil `uuid::Uuid` for the **authorized** warehouse and catalog, or an error. Reuse the same catalog `Arc` while running. The first selection binds the UUID, warehouse ID, catalog root and creation generation; a mismatch fails login. Request IDs are unique within a warehouse, not across warehouses.
 
-Without write forwarding, use one frontend per journal database; a second frontend fails at startup. The owner holds a session advisory lock, checks that lock and its ownership epoch in every journal transaction, and stops serving if its ownership probe fails. Do not use transaction pooling, reconnect the session, or promote a replica that may have lost acknowledged commits. A new owner does not fence old workers. Stop old processes and verify quiescence before replacement. An unacknowledged admission never permits dispatch, but can leave a pending record. Database commits and object publication are separate; never clear a barrier by deleting records or rerunning SQL.
+Without write forwarding, use one frontend per journal database; a second frontend fails at startup. The owner holds a session advisory lock, checks that lock and its ownership epoch in every journal transaction, and stops serving if its ownership probe fails. Do not use transaction pooling, reconnect the session, or promote a replica that may have lost acknowledged commits. A new owner does not stop old workers; it only [settles](#settle-writes-whose-writer-is-gone) unpublished appends and deletes by claiming their version. Stop old processes and verify quiescence before replacement. An unacknowledged admission never permits dispatch, but can leave a pending record. Database commits and object publication are separate; never clear a barrier by deleting records or rerunning SQL.
 
-When opened, a journal can confirm a pending append, filtered `DELETE`, or a table, namespace, or view creation or drop by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. A drop also binds the original object's identity. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
+When opened, a journal can confirm a pending append, filtered `DELETE`, or a table, namespace, or view creation or drop by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. A drop also binds the original object's identity. Missing or unreadable evidence leaves the barrier in place; scoped recovery never resubmits SQL or falls back to ambient credentials. With the [fencing upgrade](#settle-writes-whose-writer-is-gone), the owner can also settle an append or filtered `DELETE` that provably never published.
 
 ### Forward writes from standby frontends
 
@@ -118,6 +118,24 @@ To upgrade an existing journal database, run this as the migration role before e
 ALTER TABLE warehouse_journal.owner ADD COLUMN address text;
 GRANT UPDATE (address) ON warehouse_journal.owner TO serving_role;
 ```
+
+### Settle writes whose writer is gone
+
+A running write holds its journal record as pending until its outcome is recorded. If the frontend that ran it dies first, the record stays pending and blocks namespace changes and writes to that destination. To let the journal owner settle such records, install [`controller::SCOPED_JOURNAL_FENCING_SQL`](../../crates/controller/src/control/scoped_journal_fencing.sql) once as the migration role, in a transaction. It keeps every existing record and only allows a pending record to become `fenced` as well as `committed`. Frontends check for it at startup; restart them after the upgrade.
+
+When the owner opens a warehouse, before a namespace change, and when a request ID is retried, it settles each pending append or filtered `DELETE` that no write on this owner is still running:
+
+- If the operation's tagged commit exists, it is recorded as committed and a retry returns its row count.
+- Otherwise the owner claims the only version that write could publish (`read_version + 1`) with an empty marker commit. If the claim succeeds, the old writer can never publish, and the record becomes `fenced`. A retry with the same request ID gets `ABORTED` ("fenced without publication"); nothing was written. Send a new request ID to write the row again.
+- If that version already belongs to another commit, or storage cannot be read, the barrier stays.
+
+Catalog changes, drops, index and maintenance operations, and table ownership transfers keep the existing rule: only commit evidence settles them.
+
+### Shut down the journal owner
+
+`FrontendServer::serve(shutdown)` drains writes when `shutdown` resolves (the OSS server listens for Ctrl-C and SIGTERM). The journal owner refuses new writes with a retryable `UNAVAILABLE`, which a forwarding standby retries against the next owner. It keeps serving while writes that already started finish and record their outcome, for at most the execution timeout plus 20 seconds. It then stops serving, waits at most five more seconds for open requests, and returns, which releases journal ownership. A write runs to completion even when its client or forwarding frontend disconnects; a retry with the same request ID waits for it and returns the result.
+
+Allow the execution timeout plus 30 seconds for termination, for example `terminationGracePeriodSeconds: 90` with the default 60-second timeout. If the process is killed earlier, the next owner settles its writes as described above.
 
 ### Opt in to write-journal inspection
 
