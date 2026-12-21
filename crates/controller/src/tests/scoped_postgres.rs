@@ -259,3 +259,203 @@ async fn standby_waits_points_to_the_owner_and_takes_over() -> anyhow::Result<()
     running.abort();
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database named scoped_journal_test_..."]
+async fn owner_settles_writes_whose_writer_is_gone() -> anyhow::Result<()> {
+    assert!(crate::tests::postgres_tests::database().starts_with("scoped_journal_test_"));
+    let supervisor = admin().await;
+    supervisor.batch_execute(crate::SCOPED_JOURNAL_SQL).await?;
+    let (_dir, publisher) = fixture().await;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "a", Default::default()).await?,
+    );
+    let generation = catalog.scoped_snapshot().await?.generation().to_owned();
+    let warehouse = Uuid::new_v4();
+    let key: crate::control::journal::Key = ["erica".into(), "public".into(), "docs".into()];
+    let actor = Uuid::new_v4().to_string();
+    let version = async || publisher.table("docs").await.unwrap().version();
+
+    // A writer records its intent, its executor writes data, and it exits
+    // before anything is published. Its journal predates the upgrade.
+    let client = admin().await;
+    let pid: i32 = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let old = Owner::claim(client).await?;
+    let journal = old
+        .bind(warehouse, "a", catalog.clone(), generation.clone())
+        .await?;
+    let lost_sql = "INSERT INTO docs VALUES (8)";
+    let lost_request = Uuid::new_v4().to_string();
+    let (_, intent) = prepared(&publisher, lost_sql).await;
+    let lost = journal
+        .begin_request(
+            key.clone(),
+            lost_sql,
+            intent,
+            Some(lost_request.clone()),
+            Some(actor.clone()),
+        )
+        .await?;
+    supervisor
+        .query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid])
+        .await?;
+    drop((journal, old));
+
+    // Without the upgrade, the next owner cannot prove more than before.
+    let without = Owner::claim_with_timeout(admin().await, Duration::from_secs(1)).await?;
+    let journal = without
+        .bind(warehouse, "a", catalog.clone(), generation.clone())
+        .await?;
+    assert!(journal.admit_namespace_change().await.is_err());
+    assert_eq!(journal.operation(&lost.id).await?.state, "pending");
+    assert_eq!(version().await, 1);
+    let pid: i32 = supervisor
+        .query_one(
+            "SELECT pid FROM pg_locks WHERE locktype='advisory' AND objid=1",
+            &[],
+        )
+        .await?
+        .get(0);
+    supervisor
+        .query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid])
+        .await?;
+    drop((journal, without));
+
+    // Upgrade in place with the pending record, then take over.
+    supervisor
+        .batch_execute(crate::SCOPED_JOURNAL_FENCING_SQL)
+        .await?;
+    let owner = Owner::claim_with_timeout(admin().await, Duration::from_secs(1)).await?;
+    let journal = Arc::new(
+        owner
+            .bind(warehouse, "a", catalog.clone(), generation.clone())
+            .await?,
+    );
+    let answer = journal
+        .request_result(&lost_request, lost_sql, Some(&key), Some(&actor))
+        .await
+        .unwrap_err();
+    assert_eq!(answer.code(), tonic::Code::Aborted, "{answer:?}");
+    let fenced = journal.operation(&lost.id).await?;
+    assert_eq!((fenced.state.as_str(), fenced.rows), ("fenced", None));
+    // The fence took the only slot; no row was written.
+    assert_eq!(version().await, 2);
+    assert_eq!(rows(&publisher).await, 0);
+    assert_eq!(
+        journal
+            .request_result(&lost_request, lost_sql, Some(&key), Some(&actor))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Aborted
+    );
+    journal.admit_namespace_change().await?;
+    journal.admit(&key).await?;
+    // A fenced receipt is as final as a committed one.
+    assert!(supervisor
+        .execute(
+            "UPDATE warehouse_journal.operations SET payload=jsonb_set(payload,'{state}','\"pending\"') WHERE id=$1",
+            &[&lost.id],
+        )
+        .await
+        .is_err());
+
+    // A write running here is never settled, even while it blocks others.
+    let sql = "INSERT INTO docs VALUES (1),(2)";
+    let request = Uuid::new_v4().to_string();
+    let (plan, intent) = prepared(&publisher, sql).await;
+    let running = journal
+        .begin_request(
+            key.clone(),
+            sql,
+            intent,
+            Some(request.clone()),
+            Some(actor.clone()),
+        )
+        .await?;
+    assert!(journal.admit_namespace_change().await.is_err());
+    assert_eq!(journal.operation(&running.id).await?.state, "pending");
+    assert_eq!(version().await, 2);
+    // It publishes, then its writer ends without recording the result.
+    session(&publisher)
+        .await
+        .execute_logical_plan(codec_roundtrip(plan))
+        .await?
+        .collect()
+        .await?;
+    drop(running);
+    journal.admit_namespace_change().await?;
+    assert_eq!(
+        journal
+            .request_result(&request, sql, Some(&key), Some(&actor))
+            .await?,
+        Some(2)
+    );
+    assert_eq!((version().await, rows(&publisher).await), (3, 2));
+
+    // A retry waits for the live write and returns its recorded result.
+    let sql = "INSERT INTO docs VALUES (3)";
+    let request = Uuid::new_v4().to_string();
+    let (_, intent) = prepared(&publisher, sql).await;
+    let running = journal
+        .begin_request(
+            key.clone(),
+            sql,
+            intent,
+            Some(request.clone()),
+            Some(actor.clone()),
+        )
+        .await?;
+    let writer = journal.clone();
+    let finish = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The write ends after recording its result.
+        let running = running;
+        writer.committed(&running.id, 1).await
+    });
+    assert_eq!(
+        journal
+            .request_result(&request, sql, Some(&key), Some(&actor))
+            .await?,
+        Some(1)
+    );
+    finish.await??;
+
+    // Shutdown refuses new writes before recording anything.
+    assert!(owner.drain(Duration::from_secs(1)).await);
+    let (_, intent) = prepared(&publisher, sql).await;
+    let refused = journal
+        .begin_request(
+            key.clone(),
+            sql,
+            intent,
+            Some(Uuid::new_v4().to_string()),
+            Some(actor),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert!(journal
+        .pending_scoped_operations()
+        .await?
+        .entries
+        .is_empty());
+    Ok(())
+}
+
+async fn rows(catalog: &Arc<lance::LanceCatalog>) -> usize {
+    session(catalog)
+        .await
+        .sql("SELECT * FROM docs")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap()
+        .iter()
+        .map(|batch| batch.num_rows())
+        .sum()
+}

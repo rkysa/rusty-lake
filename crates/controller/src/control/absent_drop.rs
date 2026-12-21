@@ -132,5 +132,6 @@ pub(super) fn receipt(
         table_owner_transfer: None,
         state: "committed".into(),
         rows: Some(0),
+        lease: None,
     })
 }

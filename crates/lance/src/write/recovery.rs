@@ -560,21 +560,11 @@ pub(crate) async fn fence_with_handler(
     intent: &WriteIntent,
     inner: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
 ) -> Result<WriteResolution> {
-    use crate::mutation::FixedVersionCommit;
-    use lance_sdk::dataset::write::CommitBuilder;
-    use lance_table::{
-        io::commit::{ConditionalPutCommitHandler, RenameCommitHandler},
-        transaction::{Operation, Transaction},
-    };
     uuid::Uuid::parse_str(&intent.mutation_id).map_err(external)?;
     let outcome = resolve_write(intent).await?;
     if outcome != WriteResolution::Unresolved {
         return Ok(outcome);
     }
-    let expected = intent
-        .read_version
-        .checked_add(1)
-        .ok_or_else(|| invalid("Version overflow"))?;
     let latest = DatasetBuilder::from_uri(&intent.uri)
         .with_storage_options(storage_options())
         .load()
@@ -592,17 +582,53 @@ pub(crate) async fn fence_with_handler(
     if latest.version_id() != intent.read_version {
         return resolve_write(intent).await;
     }
+    let builder = DatasetBuilder::from_uri(&intent.uri).with_storage_options(storage_options());
+    let attempt = claim_slot_with(builder, &intent.uri, intent, inner).await;
+    // Never infer success/failure from the RPC. Read durable evidence even when
+    // the publish reply was lost. Read errors or foreign evidence stay blocked.
+    let outcome = resolve_write(intent).await?;
+    if outcome != WriteResolution::Unresolved {
+        return Ok(outcome);
+    }
+    attempt?;
+    Ok(WriteResolution::Unresolved)
+}
+
+/// Publish the empty fence Append for `intent` at exactly `read_version + 1`
+/// through `builder`, which carries the table's storage configuration.
+pub(crate) async fn claim_slot(
+    builder: DatasetBuilder,
+    uri: &str,
+    intent: &WriteIntent,
+) -> Result<()> {
+    claim_slot_with(builder, uri, intent, None).await
+}
+
+async fn claim_slot_with(
+    builder: DatasetBuilder,
+    uri: &str,
+    intent: &WriteIntent,
+    inner: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
+) -> Result<()> {
+    use crate::mutation::FixedVersionCommit;
+    use lance_sdk::dataset::write::CommitBuilder;
+    use lance_table::{
+        io::commit::{ConditionalPutCommitHandler, RenameCommitHandler},
+        transaction::{Operation, Transaction},
+    };
+    let expected = candidate_version(intent)?;
     let inner = inner.unwrap_or_else(|| {
-        if intent.uri.starts_with("s3://") {
+        if crate::storage::cloud_uri(uri) {
             Arc::new(ConditionalPutCommitHandler)
         } else {
             Arc::new(RenameCommitHandler)
         }
     });
+    #[cfg(feature = "recovery-test-hooks")]
+    let inner = crate::recovery_test_hooks::wrap(inner, uri);
     let handler = Arc::new(FixedVersionCommit { expected, inner });
-    let ds = DatasetBuilder::from_uri(&intent.uri)
+    let ds = builder
         .with_version(intent.read_version)
-        .with_storage_options(storage_options())
         .with_commit_handler(handler.clone())
         .load()
         .await
@@ -613,25 +639,48 @@ pub(crate) async fn fence_with_handler(
         None,
     );
     tx.transaction_properties = Some(Arc::new(
-        [(
-            "erica.fenced_mutation_id".to_owned(),
-            intent.mutation_id.clone(),
-        )]
-        .into(),
+        [(FENCE_PROPERTY.to_owned(), intent.mutation_id.clone())].into(),
     ));
-    let attempt = CommitBuilder::new(Arc::new(ds))
+    CommitBuilder::new(Arc::new(ds))
         .with_commit_handler(handler)
         .with_max_retries(0)
+        .with_skip_auto_cleanup(true)
         .execute(tx)
-        .await;
-    // Never infer success/failure from the RPC. Read durable evidence even when
-    // the publish reply was lost. Read errors or foreign evidence stay blocked.
-    let outcome = resolve_write(intent).await?;
-    if outcome != WriteResolution::Unresolved {
-        return Ok(outcome);
+        .await
+        .map(|_| ())
+        .map_err(crate::outcome::write_error)
+}
+
+const FENCE_PROPERTY: &str = "erica.fenced_mutation_id";
+
+/// Whether the only slot this write could publish is closed to it. Our own
+/// fence, or a transaction that does not mention this mutation, is `Fenced`.
+/// A transaction that does mention it (the write itself) or missing history
+/// is `Unresolved`: only commit evidence can settle that.
+pub(crate) async fn closed_slot(ds: &Dataset, intent: &WriteIntent) -> Result<WriteResolution> {
+    let slot = candidate_version(intent)?;
+    if intent.mutation_id.is_empty() || ds.version_id() < slot {
+        return Ok(WriteResolution::Unresolved);
     }
-    if let Err(e) = attempt {
-        return Err(crate::outcome::write_error(e));
+    let Some(tx) = ds
+        .read_transaction_by_version(slot)
+        .await
+        .map_err(external)?
+    else {
+        return Ok(WriteResolution::Unresolved);
+    };
+    let properties = tx.transaction_properties.as_deref();
+    let fence = properties.and_then(|p| p.get(FENCE_PROPERTY)) == Some(&intent.mutation_id)
+        && tx.read_version == intent.read_version
+        && matches!(&tx.operation, lance_table::transaction::Operation::Append { fragments } if fragments.is_empty());
+    if fence {
+        return Ok(WriteResolution::Fenced);
     }
-    Ok(WriteResolution::Unresolved)
+    let mentions =
+        properties.is_some_and(|p| p.values().any(|value| value.contains(&intent.mutation_id)));
+    Ok(if mentions {
+        WriteResolution::Unresolved
+    } else {
+        WriteResolution::Fenced
+    })
 }

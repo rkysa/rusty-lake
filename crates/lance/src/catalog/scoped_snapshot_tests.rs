@@ -205,3 +205,121 @@ async fn scoped_publication_and_append_recovery_use_the_catalog_key() {
         2
     );
 }
+
+/// A pending scoped table write whose writer is gone can be settled only from
+/// its single manifest slot: a fence there, or another transaction there,
+/// proves it can never publish. Its own publication is never fenced.
+#[tokio::test]
+async fn scoped_fence_settles_only_unpublishable_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(
+        LanceCatalog::open_scoped(temp.path().to_str().unwrap(), "a", HashMap::new())
+            .await
+            .unwrap(),
+    );
+    catalog.create_database("example", false).await.unwrap();
+    let reader = |value| {
+        let batch =
+            RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![value])) as _)])
+                .unwrap();
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema())
+    };
+    catalog
+        .for_database("example")
+        .await
+        .unwrap()
+        .create_from_reader("orders", reader(1), Default::default())
+        .await
+        .unwrap();
+    let snapshot = catalog.scoped_snapshot().await.unwrap();
+    let path = ["example", "public", "orders"].map(str::to_owned);
+    let storage = catalog.storage.as_ref().unwrap();
+    let uri = catalog
+        .resolve_relative_location(&snapshot.locations[path.as_slice()])
+        .unwrap();
+    let version = || async {
+        catalog
+            .load_scoped_dataset(&uri, storage)
+            .await
+            .unwrap()
+            .version_id()
+    };
+    let (snapshot_ref, path_ref) = (&snapshot, &path);
+    let intent = |read_version| async move {
+        let (_, mut intent) = snapshot_ref.prepare_append(path_ref).await.unwrap();
+        intent.read_version = read_version;
+        intent.mutation_id = uuid::Uuid::new_v4().to_string();
+        intent
+    };
+    let publish = |mutation: Option<&str>| {
+        let mut params = crate::WriteOptions::default()
+            .params_with_storage(storage.options())
+            .unwrap();
+        params.mode = WriteMode::Append;
+        let properties = match mutation {
+            Some(id) => HashMap::from([
+                ("erica.mutation_id".into(), id.to_owned()),
+                ("erica.rows".into(), "1".into()),
+            ]),
+            None => HashMap::new(),
+        };
+        let params = params.with_transaction_properties(properties);
+        let uri = uri.clone();
+        async move { Dataset::write(reader(2), &uri, Some(params)).await.unwrap() }
+    };
+
+    // Never published: the fence claims the slot and the write is fenced.
+    let lost = intent(1).await;
+    assert_eq!(
+        snapshot.fence_table_write(&path, &lost).await.unwrap(),
+        WriteResolution::Fenced
+    );
+    assert_eq!(version().await, 2);
+    // Repeating it reads the fence; it does not add another version.
+    assert_eq!(
+        snapshot.fence_table_write(&path, &lost).await.unwrap(),
+        WriteResolution::Fenced
+    );
+    assert_eq!(version().await, 2);
+    assert_eq!(snapshot.committed_append(&path, &lost).await.unwrap(), None);
+
+    // Published: its own commit is never fenced.
+    let published = intent(2).await;
+    publish(Some(&published.mutation_id)).await;
+    assert_eq!(
+        snapshot.fence_table_write(&path, &published).await.unwrap(),
+        WriteResolution::Unresolved
+    );
+    assert_eq!(
+        snapshot.committed_append(&path, &published).await.unwrap(),
+        Some(1)
+    );
+    assert_eq!(version().await, 3);
+
+    // Another transaction holds the only slot this write could use.
+    let displaced = intent(3).await;
+    publish(None).await;
+    assert_eq!(
+        snapshot.fence_table_write(&path, &displaced).await.unwrap(),
+        WriteResolution::Fenced
+    );
+    assert_eq!(version().await, 4);
+
+    // A replaced table or a non-table write is never settled.
+    let mut replaced = intent(4).await;
+    replaced.creation_transaction = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        snapshot.fence_table_write(&path, &replaced).await.unwrap(),
+        WriteResolution::Unresolved
+    );
+    let mut catalog_write = intent(4).await;
+    catalog_write.kind = WriteKind::Catalog;
+    assert_eq!(
+        snapshot
+            .fence_table_write(&path, &catalog_write)
+            .await
+            .unwrap(),
+        WriteResolution::Unresolved
+    );
+    assert_eq!(version().await, 4);
+}

@@ -75,6 +75,8 @@ mod scoped_insert_grants;
 mod shared_sessions;
 #[path = "result_ticket/table_owner_transfer.rs"]
 mod table_owner_transfer;
+#[path = "result_ticket/write_drain.rs"]
+mod write_drain;
 #[path = "result_ticket/write_forwarding.rs"]
 mod write_forwarding;
 

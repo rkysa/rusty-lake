@@ -179,6 +179,7 @@ impl Postgres {
             table_owner_transfer: None,
             state: "pending".into(),
             rows: None,
+            lease: None,
         };
         let payload = serde_json::to_value(&op).map_err(error)?;
         let mut client = self.client.lock().await;

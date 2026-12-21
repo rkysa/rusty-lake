@@ -15,6 +15,13 @@ impl From<Journal> for Control {
     }
 }
 impl Control {
+    /// Refuse new writes early while this journal owner shuts down.
+    pub(crate) fn admitting(&self) -> Result<(), Status> {
+        match self {
+            Self::ScopedPostgres(p) => p.admitting(),
+            _ => Ok(()),
+        }
+    }
     pub(crate) async fn operations(&self) -> Result<Vec<Operation>, Status> {
         match self {
             Self::Local(j) => j.operations(),
@@ -89,7 +96,7 @@ impl Control {
     ) -> Result<Option<i64>, Status> {
         self.reconcile(None).await?;
         let op = match self {
-            Self::ScopedPostgres(p) => p.request(id).await?,
+            Self::ScopedPostgres(p) => p.finished_request(id).await?,
             _ => self
                 .operations()
                 .await?
@@ -176,6 +183,9 @@ impl Control {
     pub(crate) async fn admit_namespace_change(&self) -> Result<(), Status> {
         if let Self::Local(j) = self {
             return j.admit_namespace_change();
+        }
+        if let Self::ScopedPostgres(j) = self {
+            j.reconcile(None).await?;
         }
         if !self.unresolved().await?.is_empty() {
             return Err(Status::failed_precondition(

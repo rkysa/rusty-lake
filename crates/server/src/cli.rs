@@ -5,7 +5,8 @@ use clap::Parser;
 
 use crate::{args::Args, users};
 use controller::{
-    load_environment, maintenance, FrontendAuth, FrontendConfig, FrontendServer, FrontendTls, QueryExtensions,
+    load_environment, maintenance, FrontendAuth, FrontendConfig, FrontendServer, FrontendTls,
+    QueryExtensions,
 };
 
 /// Run the OSS command line, including offline operator commands. Unlike the
@@ -54,31 +55,45 @@ pub(crate) async fn run_oss_cli() -> anyhow::Result<()> {
     if let Some(resolver) = query_runtime::stock_file_reads_from_env()? {
         extensions = extensions.with_file_reads(resolver);
     }
-    let server = FrontendServer::start_with_extensions(FrontendConfig {
-        catalog_root: root.to_owned(),
-        scheduler: args.scheduler,
-        flight_bind: args.flight_bind,
-        state_dir: args.state_dir,
-        control_database: args.control_database,
-        max_upload_bytes: args.max_upload_bytes,
-        execution_timeout: Duration::from_secs(args.execution_timeout_seconds),
-        auth,
-        namespace_authorization_preview: args.namespace_authorization_preview,
-        tls,
-        auth_session_ttl_seconds: args.auth_session_ttl_seconds,
-        auth_max_sessions: args.auth_max_sessions,
-        auth_max_password_checks: args.auth_max_password_checks,
-    }, extensions)
+    let server = FrontendServer::start_with_extensions(
+        FrontendConfig {
+            catalog_root: root.to_owned(),
+            scheduler: args.scheduler,
+            flight_bind: args.flight_bind,
+            state_dir: args.state_dir,
+            control_database: args.control_database,
+            max_upload_bytes: args.max_upload_bytes,
+            execution_timeout: Duration::from_secs(args.execution_timeout_seconds),
+            auth,
+            namespace_authorization_preview: args.namespace_authorization_preview,
+            tls,
+            auth_session_ttl_seconds: args.auth_session_ttl_seconds,
+            auth_max_sessions: args.auth_max_sessions,
+            auth_max_password_checks: args.auth_max_password_checks,
+        },
+        extensions,
+    )
     .await?;
     eprintln!(
         "Arrow Flight SQL available at {scheme}://{}",
         server.local_addr()?
     );
-    server
-        .serve(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+    server.serve(shutdown_signal()?).await
+}
+
+/// Ctrl-C, or SIGTERM from a process supervisor such as Kubernetes.
+fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = ()>> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 async fn run_offline(args: &Args, root: &str) -> anyhow::Result<()> {
