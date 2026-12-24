@@ -100,9 +100,11 @@ with db.connect(a.flight,autocommit=True) as conn:
         try:
             actual,schema=query(sql)
             record.update(actual=actual,schema=schema)
-            assert actual==expected,(label, 'actual count', len(actual), 'expected count', len(expected), 'actual sample',actual[:10], 'expected sample',expected[:10])
+            if actual!=expected:
+                raise RuntimeError(label, 'actual count', len(actual), 'expected count', len(expected), 'actual sample',actual[:10], 'expected sample',expected[:10])
             submitted=[j for j in jobs()if j['job_id']not in prior]
-            assert submitted and all(j['status']=='Completed'for j in submitted),submitted
+            if not submitted or any(j['status']!='Completed'for j in submitted):
+                raise RuntimeError(submitted)
             record.update(passed=True,jobs=submitted)
             print('PASS:',label,flush=True)
         except Exception as error:

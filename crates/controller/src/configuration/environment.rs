@@ -32,7 +32,7 @@ mod tests {
         } else {
             loaded.unwrap();
             assert_eq!(
-                std::env::var("PG_PASSWORD").ok().as_deref(),
+                std::env::var("DOTENV_TEST").ok().as_deref(),
                 Some(expected.as_str())
             );
         }
@@ -42,17 +42,17 @@ mod tests {
     fn dotenv_loading_is_optional_private_and_preserves_environment() {
         for (file, inherited, expected) in [
             (
-                Some("PG_PASSWORD='private-test-value'\n"),
+                Some("DOTENV_TEST='private-test-value'\n"),
                 None,
                 "private-test-value",
             ),
             (
-                Some("PG_PASSWORD=file\n"),
+                Some("DOTENV_TEST=file\n"),
                 Some("shell-value"),
                 "shell-value",
             ),
             (None, Some("without-file"), "without-file"),
-            (Some("PG_PASSWORD='private-test-value\n"), None, "invalid"),
+            (Some("DOTENV_TEST='private-test-value\n"), None, "invalid"),
         ] {
             let directory = tempfile::tempdir().unwrap();
             if let Some(file) = file {
@@ -67,10 +67,10 @@ mod tests {
                     "configuration::environment::tests::dotenv_child_probe",
                 ])
                 .current_dir(&child_dir)
-                .env_remove("PG_PASSWORD")
+                .env_remove("DOTENV_TEST")
                 .env("ERICA_DOTENV_PROBE", expected);
             if let Some(value) = inherited {
-                child.env("PG_PASSWORD", value);
+                child.env("DOTENV_TEST", value);
             }
             let result = child.output().unwrap();
             assert!(result.status.success(), "dotenv child probe failed");
