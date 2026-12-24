@@ -41,6 +41,8 @@ jobs:
 
       - name: Run Clippy
         # Clippy reports a warning once per build target. Keep one per location.
+        # bash enables pipefail, so a failed Clippy run fails this step.
+        shell: bash
         run: |
           cargo clippy --locked --workspace --all-targets --message-format=json |
             jq -c 'select(.reason == "compiler-message" and .message.spans[0] != null)' |
