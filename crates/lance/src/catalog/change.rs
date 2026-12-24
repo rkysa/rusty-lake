@@ -5,28 +5,33 @@ use crate::{external, invalid, recovery::ScopedCatalogOperation, WriteIntent, Wr
 use datafusion::{
     arrow::{
         array::{Array, StringArray},
-        compute::concat_batches,
         record_batch::RecordBatch,
     },
     common::Result,
 };
 use lance_sdk::dataset::builder::DatasetBuilder;
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use super::{
-    ownership,
+    ownership::{self, RelationKind, ViewRows},
     views::{self, ViewDefinition},
     NamespaceIdentity, NamespaceOwner,
 };
 
-type Changes = (
-    RecordBatch,
-    Vec<[Option<String>; 4]>,
-    Vec<u32>,
-    bool,
-    BTreeMap<usize, Option<String>>,
-    Option<Option<String>>,
-);
+/// The validated rows that a catalog change publishes.
+pub(super) struct ChangedRows {
+    pub batch: RecordBatch,
+    /// New `object_id`, `object_type`, `location` and `metadata` values.
+    pub additions: Vec<[Option<String>; 4]>,
+    /// Rows of `batch` to retain.
+    pub keep: Vec<u32>,
+    /// The first addition is a table whose data must be written first.
+    pub stage: bool,
+    /// New metadata for retained rows.
+    pub updates: BTreeMap<usize, Option<String>>,
+    /// New value of the root's view property, which has no row.
+    pub root_update: Option<Option<String>>,
+}
 
 #[derive(Debug, Clone)]
 pub enum CatalogChange {
@@ -63,7 +68,7 @@ pub enum CatalogChange {
     },
     SetRelationOwner {
         path: Vec<String>,
-        kind: ownership::RelationKind,
+        kind: RelationKind,
         expected: Option<NamespaceIdentity>,
         identity: NamespaceIdentity,
     },
@@ -161,44 +166,494 @@ pub(super) async fn change_rows(
     change: &CatalogChange,
     storage: Option<&super::options::ScopedStorage>,
     expected_owner: Option<NamespaceIdentity>,
-) -> Result<Changes> {
-    let scoped = storage.is_some();
-    match (scoped, change, expected_owner) {
-        (true, _, Some(expected)) if change.scoped_owned_change(expected).is_some() => {}
-        (
-            true,
-            CatalogChange::DropView { .. }
-            | CatalogChange::DropTable { .. }
-            | CatalogChange::DropNamespace { .. }
-            | CatalogChange::SetRelationOwner { .. }
-            | CatalogChange::SetNamespaceOwner { .. },
-            _,
-        )
-        | (_, _, Some(_)) => {
-            return Err(invalid(
-                "Expected a supported scoped change to an owned object",
-            ))
-        }
-        _ => {}
-    }
+) -> Result<ChangedRows> {
+    check_scope(change, storage.is_some(), expected_owner)?;
     if intent.kind != WriteKind::Catalog {
         return Err(invalid("Expected catalog write intent"));
     }
-    let builder = DatasetBuilder::from_uri(&intent.uri).with_version(intent.read_version);
-    let builder = match storage {
-        Some(storage) => storage.configure(builder),
-        None => builder.with_storage_options(crate::storage_options()),
-    };
-    let ds = builder.load().await.map_err(external)?;
-    if scoped
-        && (!ds.manifest().base_paths.is_empty()
-            || crate::recovery::creation_transaction(&ds).await? != intent.creation_transaction)
-    {
-        return Err(invalid("Scoped catalog manifest changed"));
+    let manifest = Manifest::load(intent, storage).await?;
+    match change {
+        CatalogChange::CreateNamespace {
+            path,
+            if_not_exists,
+            database,
+        } => manifest.create_namespace(path, *if_not_exists, *database, None),
+        CatalogChange::CreateOwnedNamespace {
+            path,
+            if_not_exists,
+            identity,
+        } => manifest.create_namespace(path, *if_not_exists, false, Some(*identity)),
+        CatalogChange::SetNamespaceOwner {
+            path,
+            expected,
+            identity,
+        } => manifest.set_namespace_owner(path, *expected, *identity),
+        CatalogChange::DropNamespace {
+            path,
+            if_exists,
+            database,
+        } => manifest.drop_namespace(path, *if_exists, *database, expected_owner),
+        CatalogChange::CreateTable {
+            path,
+            if_not_exists,
+        } => manifest.create_table(path, *if_not_exists, None),
+        CatalogChange::CreateOwnedTable {
+            path,
+            if_not_exists,
+            identity,
+        } => manifest.create_table(path, *if_not_exists, Some(*identity)),
+        CatalogChange::SetRelationOwner {
+            path,
+            kind,
+            expected,
+            identity,
+        } => manifest.set_relation_owner(path, *kind, *expected, *identity),
+        CatalogChange::DropTable { path, if_exists } => {
+            manifest.drop_table(path, *if_exists, expected_owner)
+        }
+        CatalogChange::CreateView { path, definition } => manifest.create_view(path, definition),
+        CatalogChange::DropView { path, if_exists } => {
+            manifest.drop_view(path, *if_exists, expected_owner)
+        }
     }
-    // Match the pinned Directory Catalog's forward-compatibility contract:
-    // no catalog feature bits are understood by this build. Never silently
-    // overwrite a newer manifest, even if its Arrow columns look familiar.
+}
+
+/// An expected owner is only for scoped changes to owned objects, and those
+/// changes always need one.
+fn check_scope(
+    change: &CatalogChange,
+    scoped: bool,
+    expected_owner: Option<NamespaceIdentity>,
+) -> Result<()> {
+    let supported = match expected_owner {
+        Some(expected) => scoped && change.scoped_owned_change(expected).is_some(),
+        None => {
+            !scoped
+                || !matches!(
+                    change,
+                    CatalogChange::DropView { .. }
+                        | CatalogChange::DropTable { .. }
+                        | CatalogChange::DropNamespace { .. }
+                        | CatalogChange::SetRelationOwner { .. }
+                        | CatalogChange::SetNamespaceOwner { .. }
+                )
+        }
+    };
+    if !supported {
+        return Err(invalid(
+            "Expected a supported scoped change to an owned object",
+        ));
+    }
+    Ok(())
+}
+
+/// The pinned catalog manifest that a change is validated against.
+struct Manifest {
+    batch: RecordBatch,
+    ids: StringArray,
+    kinds: StringArray,
+    metadata: StringArray,
+    /// Views by namespace, with the namespace's row; the root has none.
+    views: ViewRows,
+}
+
+impl Manifest {
+    async fn load(
+        intent: &WriteIntent,
+        storage: Option<&super::options::ScopedStorage>,
+    ) -> Result<Self> {
+        let builder = DatasetBuilder::from_uri(&intent.uri).with_version(intent.read_version);
+        let builder = match storage {
+            Some(storage) => storage.configure(builder),
+            None => builder.with_storage_options(crate::storage_options()),
+        };
+        let ds = builder.load().await.map_err(external)?;
+        if storage.is_some()
+            && (!ds.manifest().base_paths.is_empty()
+                || crate::recovery::creation_transaction(&ds).await? != intent.creation_transaction)
+        {
+            return Err(invalid("Scoped catalog manifest changed"));
+        }
+        check_feature_flags(&ds)?;
+        let batch = ownership::read_batch(&ds).await?;
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .and_then(|a| a.as_any().downcast_ref::<StringArray>())
+                .cloned()
+                .ok_or_else(|| invalid(format!("Unsupported catalog {name}")))
+        };
+        let (ids, kinds, metadata) = (
+            column("object_id")?,
+            column("object_type")?,
+            column("metadata")?,
+        );
+        let views = ownership::read_view_rows(&ds, &batch)?;
+        Ok(Self {
+            batch,
+            ids,
+            kinds,
+            metadata,
+            views,
+        })
+    }
+
+    fn create_namespace(
+        self,
+        path: &[String],
+        if_not_exists: bool,
+        database: bool,
+        identity: Option<NamespaceIdentity>,
+    ) -> Result<ChangedRows> {
+        self.require_unused(identity)?;
+        validate_namespace(path, database)?;
+        let mut additions = Vec::new();
+        if self.is_missing(path, "namespace", if_not_exists)? {
+            let metadata = identity
+                .map(|identity| ownership::write(None, identity))
+                .transpose()?;
+            additions.push(new_row(path.join("$"), "namespace", metadata));
+        }
+        // Database and its public schema are one atomic catalog transaction.
+        if database {
+            let public = format!("{}$public", path.join("$"));
+            if self.find(&public).is_none() {
+                additions.push(new_row(public, "namespace", None));
+            }
+        }
+        Ok(ChangedRows {
+            additions,
+            ..self.unchanged()
+        })
+    }
+
+    fn create_table(
+        self,
+        path: &[String],
+        if_not_exists: bool,
+        identity: Option<NamespaceIdentity>,
+    ) -> Result<ChangedRows> {
+        self.require_unused(identity)?;
+        super::validate_path(path)?;
+        if !self.is_missing(path, "table", if_not_exists)? {
+            return Ok(self.unchanged());
+        }
+        let metadata = identity
+            .map(|identity| ownership::write_table(None, identity))
+            .transpose()?;
+        Ok(ChangedRows {
+            additions: vec![new_row(path.join("$"), "table", metadata)],
+            stage: true,
+            ..self.unchanged()
+        })
+    }
+
+    fn create_view(self, path: &[String], definition: &ViewDefinition) -> Result<ChangedRows> {
+        self.require_unused(definition.identity)?;
+        super::validate_path(path)?;
+        self.require_no_object(path)?;
+        let (name, parent) = path.split_last().unwrap();
+        let Some((_, views)) = self.views.get(parent) else {
+            return Err(invalid("View namespace does not exist"));
+        };
+        if views.contains_key(name) {
+            return Err(invalid("View already exists"));
+        }
+        if definition.query.is_empty() || definition.query.len() > 65536 {
+            return Err(invalid("Invalid view query size"));
+        }
+        for dependency in &definition.dependencies {
+            super::validate_path(dependency)?;
+            if self.find_kind(&dependency.join("$"), "table").is_none() {
+                return Err(invalid("View dependency must be an existing base table"));
+            }
+        }
+        self.edit_views(parent, |views| {
+            views.insert(name.clone(), definition.clone());
+        })
+    }
+
+    fn drop_namespace(
+        self,
+        path: &[String],
+        if_exists: bool,
+        database: bool,
+        expected_owner: Option<NamespaceIdentity>,
+    ) -> Result<ChangedRows> {
+        validate_namespace(path, database)?;
+        let existing = self.object(path, "namespace")?;
+        self.require_owner(existing, expected_owner, ownership::read_namespace)?;
+        if self
+            .views
+            .iter()
+            .any(|(namespace, (_, views))| namespace.starts_with(path) && !views.is_empty())
+        {
+            return Err(invalid("Namespace contains views; drop the views first"));
+        }
+        if existing.is_none() && !if_exists {
+            return Err(invalid("Catalog object does not exist"));
+        }
+        let mut removed = Vec::from_iter(existing);
+        let prefix = format!("{}$", path.join("$"));
+        let public = format!("{prefix}public");
+        for row in (0..self.ids.len()).filter(|&row| self.ids.value(row).starts_with(&prefix)) {
+            if !database || self.ids.value(row) != public || self.kinds.value(row) != "namespace" {
+                return Err(invalid("Namespace is not empty"));
+            }
+            removed.push(row);
+        }
+        Ok(self.without(&removed))
+    }
+
+    fn drop_table(
+        self,
+        path: &[String],
+        if_exists: bool,
+        expected_owner: Option<NamespaceIdentity>,
+    ) -> Result<ChangedRows> {
+        super::validate_path(path)?;
+        let existing = self.object(path, "table")?;
+        self.require_owner(existing, expected_owner, ownership::read_table)?;
+        let Some(row) = existing else {
+            if !if_exists {
+                return Err(invalid("Catalog object does not exist"));
+            }
+            return Ok(self.unchanged());
+        };
+        if self
+            .views
+            .values()
+            .flat_map(|(_, views)| views.values())
+            .any(|view| view.dependencies.contains(path))
+        {
+            return Err(invalid(
+                "Table is referenced by a view; drop the view first",
+            ));
+        }
+        Ok(self.without(&[row]))
+    }
+
+    fn drop_view(
+        self,
+        path: &[String],
+        if_exists: bool,
+        expected_owner: Option<NamespaceIdentity>,
+    ) -> Result<ChangedRows> {
+        super::validate_path(path)?;
+        self.require_no_object(path)?;
+        let (name, parent) = path.split_last().unwrap();
+        let Some((_, views)) = self.views.get(parent) else {
+            if !if_exists {
+                return Err(invalid("View namespace does not exist"));
+            }
+            return Ok(self.unchanged());
+        };
+        let view = views.get(name);
+        if expected_owner.is_some() && view.and_then(|view| view.identity) != expected_owner {
+            return Err(invalid("Owned view identity changed"));
+        }
+        if view.is_none() && !if_exists {
+            return Err(invalid("View does not exist"));
+        }
+        self.edit_views(parent, |views| {
+            views.remove(name);
+        })
+    }
+
+    fn set_namespace_owner(
+        self,
+        path: &[String],
+        expected: Option<NamespaceIdentity>,
+        identity: NamespaceIdentity,
+    ) -> Result<ChangedRows> {
+        super::path::validate_namespace_path(path)?;
+        let existing = ownership::identities(&self.batch, &self.views)?;
+        if existing.namespaces.get(path) != Some(&expected)
+            || expected.is_some_and(|previous| previous.id != identity.id)
+            || identity_used(&existing, identity.id, Some(path))
+        {
+            return Err(invalid("Namespace missing or identity changed"));
+        }
+        let row = self
+            .find_kind(&path.join("$"), "namespace")
+            .ok_or_else(|| invalid("Namespace does not exist"))?;
+        self.check_size()?;
+        let value = ownership::write(views::text(&self.metadata, row), identity)?;
+        Ok(self.with_metadata(row, Some(value)))
+    }
+
+    fn set_relation_owner(
+        self,
+        path: &[String],
+        kind: RelationKind,
+        expected: Option<NamespaceIdentity>,
+        identity: NamespaceIdentity,
+    ) -> Result<ChangedRows> {
+        super::validate_path(path)?;
+        if expected.is_some_and(|old| old.id != identity.id) || self.check_size().is_err() {
+            return Err(invalid("Relation identity changed"));
+        }
+        let existing = ownership::identities(&self.batch, &self.views)?;
+        if existing.relations.get(path) != Some(&(kind, expected))
+            || identity_used(&existing, identity.id, Some(path))
+        {
+            return Err(invalid("Relation does not exist or identity changed"));
+        }
+        match kind {
+            RelationKind::Table => {
+                let row = self
+                    .find_kind(&path.join("$"), "table")
+                    .ok_or_else(|| invalid("Table does not exist"))?;
+                let value = ownership::write_table(views::text(&self.metadata, row), identity)?;
+                Ok(self.with_metadata(row, Some(value)))
+            }
+            RelationKind::View => {
+                let (name, parent) = path.split_last().unwrap();
+                self.edit_views(parent, |views| {
+                    views
+                        .get_mut(name)
+                        .expect("validated view definition")
+                        .identity = Some(identity);
+                })
+            }
+        }
+    }
+
+    fn check_size(&self) -> Result<()> {
+        if self.ids.len() > u32::MAX as usize {
+            return Err(invalid("Catalog too large"));
+        }
+        Ok(())
+    }
+
+    fn find(&self, id: &str) -> Option<usize> {
+        (0..self.ids.len()).find(|&row| self.ids.value(row) == id)
+    }
+
+    fn find_kind(&self, id: &str, kind: &str) -> Option<usize> {
+        (0..self.ids.len()).find(|&row| self.ids.value(row) == id && self.kinds.value(row) == kind)
+    }
+
+    /// The row of a namespace or table, if its name is not held by something else.
+    fn object(&self, path: &[String], kind: &str) -> Result<Option<usize>> {
+        self.check_size()?;
+        let (name, parent) = path.split_last().unwrap();
+        if self
+            .views
+            .get(parent)
+            .is_some_and(|(_, views)| views.contains_key(name))
+        {
+            return Err(invalid("Catalog name held by a view"));
+        }
+        let existing = self.find(&path.join("$"));
+        if existing.is_some_and(|row| self.kinds.value(row) != kind) {
+            return Err(invalid("Catalog name held by another object type"));
+        }
+        Ok(existing)
+    }
+
+    fn require_no_object(&self, path: &[String]) -> Result<()> {
+        self.check_size()?;
+        if self.find(&path.join("$")).is_some() {
+            return Err(invalid("Catalog name held by a table"));
+        }
+        Ok(())
+    }
+
+    fn require_unused(&self, identity: Option<NamespaceIdentity>) -> Result<()> {
+        let Some(identity) = identity else {
+            return Ok(());
+        };
+        let existing = ownership::identities(&self.batch, &self.views)?;
+        if identity_used(&existing, identity.id, None) {
+            return Err(invalid("Duplicate protected resource identity"));
+        }
+        Ok(())
+    }
+
+    fn require_owner(
+        &self,
+        existing: Option<usize>,
+        expected: Option<NamespaceIdentity>,
+        read: fn(Option<&str>) -> Result<Option<NamespaceIdentity>>,
+    ) -> Result<()> {
+        if expected.is_none() {
+            return Ok(());
+        }
+        let row = existing.ok_or_else(|| invalid("Owned object identity changed"))?;
+        if read(views::text(&self.metadata, row))? != expected {
+            return Err(invalid("Owned object identity changed"));
+        }
+        Ok(())
+    }
+
+    /// Whether a namespace or table must be created, after checking its parent.
+    fn is_missing(&self, path: &[String], kind: &str, if_not_exists: bool) -> Result<bool> {
+        if self.object(path, kind)?.is_some() {
+            if !if_not_exists {
+                return Err(invalid("Catalog object already exists"));
+            }
+            return Ok(false);
+        }
+        let parent = &path[..path.len() - 1];
+        if !parent.is_empty() && self.find_kind(&parent.join("$"), "namespace").is_none() {
+            return Err(invalid("Parent namespace does not exist"));
+        }
+        Ok(true)
+    }
+
+    fn unchanged(self) -> ChangedRows {
+        self.without(&[])
+    }
+
+    fn without(self, removed: &[usize]) -> ChangedRows {
+        let keep = (0..self.ids.len())
+            .filter(|row| !removed.contains(row))
+            .map(|row| row as u32)
+            .collect();
+        ChangedRows {
+            batch: self.batch,
+            additions: Vec::new(),
+            keep,
+            stage: false,
+            updates: BTreeMap::new(),
+            root_update: None,
+        }
+    }
+
+    fn with_metadata(self, row: usize, value: Option<String>) -> ChangedRows {
+        ChangedRows {
+            updates: BTreeMap::from([(row, value)]),
+            ..self.unchanged()
+        }
+    }
+
+    fn edit_views(
+        mut self,
+        namespace: &[String],
+        edit: impl FnOnce(&mut views::Views),
+    ) -> Result<ChangedRows> {
+        let (row, views) = self
+            .views
+            .get_mut(namespace)
+            .expect("validated view namespace");
+        edit(views);
+        if let Some(row) = *row {
+            let value = views::encode(views::text(&self.metadata, row), views)?;
+            return Ok(self.with_metadata(row, value));
+        }
+        let value = views::encode_views(views)?;
+        Ok(ChangedRows {
+            root_update: Some(value),
+            ..self.unchanged()
+        })
+    }
+}
+
+/// Match the pinned Directory Catalog's forward-compatibility contract:
+/// no catalog feature bits are understood by this build. Never silently
+/// overwrite a newer manifest, even if its Arrow columns look familiar.
+fn check_feature_flags(ds: &lance_sdk::Dataset) -> Result<()> {
     for key in [
         "lance.namespace.manifest.reader_feature_flags",
         "lance.namespace.manifest.writer_feature_flags",
@@ -211,348 +666,19 @@ pub(super) async fn change_rows(
             }
         }
     }
-    let batches = ds.scan().try_into_stream().await.map_err(external)?;
-    use futures::TryStreamExt;
-    let batches: Vec<RecordBatch> = batches.try_collect().await.map_err(external)?;
-    let schema = Arc::new(datafusion::arrow::datatypes::Schema::from(ds.schema()));
-    let batch = concat_batches(&schema, &batches).map_err(external)?;
-    let ids = batch
-        .column_by_name("object_id")
-        .and_then(|a| a.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| invalid("Unsupported catalog object_id"))?;
-    let kinds = batch
-        .column_by_name("object_type")
-        .and_then(|a| a.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| invalid("Unsupported catalog object_type"))?;
-    let metadata = batch
-        .column_by_name("metadata")
-        .and_then(|a| a.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| invalid("Unsupported catalog metadata"))?;
-    let mut view_rows = BTreeMap::new();
-    for row in 0..ids.len() {
-        if kinds.value(row) == "namespace" {
-            view_rows.insert(
-                views::namespace_path(ids.value(row)),
-                (Some(row), views::decode(views::text(metadata, row))?),
-            );
-        }
-    }
-    view_rows.insert(
-        vec![],
-        (
-            None,
-            views::decode_views(ds.metadata().get(views::PROPERTY).map(String::as_str))?,
-        ),
-    );
-    if let CatalogChange::SetNamespaceOwner {
-        path,
-        expected,
-        identity,
-    } = change
-    {
-        super::path::validate_namespace_path(path)?;
-        let existing = ownership::identities(&batch, &view_rows)?;
-        if existing.namespaces.get(path) != Some(expected)
-            || expected.is_some_and(|previous| previous.id != identity.id)
-            || identity_used(&existing, identity.id, Some(path))
-        {
-            return Err(invalid("Namespace missing or identity changed"));
-        }
-        let id = path.join("$");
-        let row = (0..ids.len())
-            .find(|&i| ids.value(i) == id && kinds.value(i) == "namespace")
-            .ok_or_else(|| invalid("Namespace does not exist"))?;
-        if ids.len() > u32::MAX as usize {
-            return Err(invalid("Catalog too large"));
-        }
-        let value = ownership::write(views::text(metadata, row), *identity)?;
-        let keep = (0..ids.len()).map(|i| i as u32).collect();
-        return Ok((
-            batch,
-            vec![],
-            keep,
-            false,
-            BTreeMap::from([(row, Some(value))]),
-            None,
-        ));
-    }
-    let mut updates = BTreeMap::new();
-    let mut root_update = None;
-    use ownership::RelationKind;
-    if let CatalogChange::SetRelationOwner {
-        path,
-        kind,
-        expected,
-        identity,
-    } = change
-    {
-        super::validate_path(path)?;
-        if expected.is_some_and(|old| old.id != identity.id) || ids.len() > u32::MAX as usize {
-            return Err(invalid("Relation identity changed"));
-        }
-        let existing = ownership::identities(&batch, &view_rows)?;
-        let old = existing.relations.get(path);
-        if old != Some(&(*kind, *expected)) || identity_used(&existing, identity.id, Some(path)) {
-            return Err(invalid("Relation does not exist or identity changed"));
-        }
-        match kind {
-            RelationKind::Table => {
-                let id = path.join("$");
-                let row = (0..ids.len())
-                    .find(|&i| ids.value(i) == id && kinds.value(i) == "table")
-                    .ok_or_else(|| invalid("Table does not exist"))?;
-                updates.insert(
-                    row,
-                    Some(ownership::write_table(
-                        views::text(metadata, row),
-                        *identity,
-                    )?),
-                );
-            }
-            RelationKind::View => {
-                let (name, parent) = path.split_last().unwrap();
-                let (row, definitions) =
-                    view_rows.get_mut(parent).expect("validated view namespace");
-                definitions
-                    .get_mut(name)
-                    .expect("validated view definition")
-                    .identity = Some(*identity);
-                if let Some(row) = *row {
-                    updates.insert(row, views::encode(views::text(metadata, row), definitions)?);
-                } else {
-                    root_update = Some(views::encode_views(definitions)?);
-                }
-            }
-        }
-        let keep = (0..ids.len()).map(|i| i as u32).collect();
-        return Ok((batch, vec![], keep, false, updates, root_update));
-    }
-    let proposed = match change {
-        CatalogChange::CreateOwnedTable { identity, .. }
-        | CatalogChange::CreateOwnedNamespace { identity, .. } => Some(*identity),
-        CatalogChange::CreateView { definition, .. } => definition.identity,
-        _ => None,
-    };
-    if let Some(identity) = proposed {
-        if identity_used(
-            &ownership::identities(&batch, &view_rows)?,
-            identity.id,
-            None,
-        ) {
-            return Err(invalid("Duplicate protected resource identity"));
-        }
-    }
-    let (path, create, if_exists, namespace, database, view) = match change {
-        CatalogChange::CreateNamespace {
-            path,
-            if_not_exists,
-            database,
-        } => (path, true, *if_not_exists, true, *database, false),
-        CatalogChange::CreateOwnedNamespace {
-            path,
-            if_not_exists,
-            ..
-        } => (path, true, *if_not_exists, true, false, false),
-        CatalogChange::SetNamespaceOwner { .. } | CatalogChange::SetRelationOwner { .. } => {
-            unreachable!("handled above")
-        }
-        CatalogChange::DropNamespace {
-            path,
-            if_exists,
-            database,
-        } => (path, false, *if_exists, true, *database, false),
-        CatalogChange::CreateTable {
-            path,
-            if_not_exists,
-        }
-        | CatalogChange::CreateOwnedTable {
-            path,
-            if_not_exists,
-            ..
-        } => (path, true, *if_not_exists, false, false, false),
-        CatalogChange::DropTable { path, if_exists } => {
-            (path, false, *if_exists, false, false, false)
-        }
-        CatalogChange::CreateView { path, .. } => (path, true, false, false, false, true),
-        CatalogChange::DropView { path, if_exists } => {
-            (path, false, *if_exists, false, false, true)
-        }
-    };
-    if namespace {
-        super::path::validate_namespace_path(path)?;
-    } else {
-        super::validate_path(path)?;
-    }
+    Ok(())
+}
+
+fn validate_namespace(path: &[String], database: bool) -> Result<()> {
+    super::path::validate_namespace_path(path)?;
     if database && path.len() != 1 {
         return Err(invalid("Invalid catalog path"));
     }
-    if ids.len() > u32::MAX as usize {
-        return Err(invalid("Catalog too large"));
-    }
-    let id = path.join("$");
-    let existing = (0..ids.len()).find(|&i| ids.value(i) == id);
-    let (name, parent) = path.split_last().unwrap();
-    let existing_view = view_rows
-        .get(parent)
-        .is_some_and(|(_, definitions)| definitions.contains_key(name));
-    if view {
-        if existing.is_some() {
-            return Err(invalid("Catalog name held by a table"));
-        }
-        if let Some((row, definitions)) = view_rows.get_mut(parent) {
-            match change {
-                CatalogChange::CreateView { definition, .. } => {
-                    if existing_view {
-                        return Err(invalid("View already exists"));
-                    }
-                    if definition.query.is_empty() || definition.query.len() > 65536 {
-                        return Err(invalid("Invalid view query size"));
-                    }
-                    for dependency in &definition.dependencies {
-                        super::validate_path(dependency)?;
-                        let dep = dependency.join("$");
-                        if !(0..ids.len()).any(|i| ids.value(i) == dep && kinds.value(i) == "table")
-                        {
-                            return Err(invalid("View dependency must be an existing base table"));
-                        }
-                    }
-                    definitions.insert(name.clone(), definition.clone());
-                }
-                CatalogChange::DropView { .. } => {
-                    if let Some(expected) = expected_owner {
-                        if definitions.get(name).and_then(|view| view.identity) != Some(expected) {
-                            return Err(invalid("Owned view identity changed"));
-                        }
-                    }
-                    if definitions.remove(name).is_none() && !if_exists {
-                        return Err(invalid("View does not exist"));
-                    }
-                }
-                _ => unreachable!(),
-            }
-            if let Some(row) = *row {
-                updates.insert(row, views::encode(views::text(metadata, row), definitions)?);
-            } else {
-                root_update = Some(views::encode_views(definitions)?);
-            }
-        } else if create || !if_exists {
-            return Err(invalid("View namespace does not exist"));
-        }
-        let keep = (0..ids.len()).map(|i| i as u32).collect();
-        return Ok((batch, vec![], keep, false, updates, root_update));
-    }
-    if existing_view {
-        return Err(invalid("Catalog name held by a view"));
-    }
-    if let Some(i) = existing {
-        if kinds.value(i) != if namespace { "namespace" } else { "table" } {
-            return Err(invalid("Catalog name held by another object type"));
-        }
-    }
-    if let Some(expected) = expected_owner {
-        let row = existing.ok_or_else(|| invalid("Owned object identity changed"))?;
-        let raw = views::text(metadata, row);
-        let identity = if namespace {
-            ownership::read_namespace(raw)?
-        } else {
-            ownership::read_table(raw)?
-        };
-        if identity != Some(expected) {
-            return Err(invalid("Owned object identity changed"));
-        }
-    }
-    if !create
-        && !namespace
-        && existing.is_some()
-        && view_rows.values().any(|(_, definitions)| {
-            definitions.values().any(|definition| {
-                definition
-                    .dependencies
-                    .iter()
-                    .any(|dep| dep.as_slice() == path)
-            })
-        })
-    {
-        return Err(invalid(
-            "Table is referenced by a view; drop the view first",
-        ));
-    }
-    if !create
-        && namespace
-        && view_rows
-            .iter()
-            .any(|(ns, (_, definitions))| ns.starts_with(path) && !definitions.is_empty())
-    {
-        return Err(invalid("Namespace contains views; drop the views first"));
-    }
-    let mut additions = Vec::new();
-    let mut removed = Vec::new();
-    let mut stage = false;
-    if create {
-        let new_metadata = match change {
-            CatalogChange::CreateOwnedNamespace { identity, .. } => {
-                Some(ownership::write(None, *identity)?)
-            }
-            CatalogChange::CreateOwnedTable { identity, .. } => {
-                Some(ownership::write_table(None, *identity)?)
-            }
-            _ => None,
-        };
-        if existing.is_some() {
-            if !if_exists {
-                return Err(invalid("Catalog object already exists"));
-            }
-        } else {
-            if path.len() > 1 {
-                let parent = path[..path.len() - 1].join("$");
-                if !(0..ids.len()).any(|i| ids.value(i) == parent && kinds.value(i) == "namespace")
-                {
-                    return Err(invalid("Parent namespace does not exist"));
-                }
-            }
-            additions.push([
-                Some(id.clone()),
-                Some(if namespace { "namespace" } else { "table" }.into()),
-                None,
-                new_metadata,
-            ]);
-            stage = !namespace;
-        }
-        // Database and its public schema are one atomic catalog transaction.
-        if database {
-            let public = format!("{id}$public");
-            if !(0..ids.len()).any(|i| ids.value(i) == public) {
-                additions.push([Some(public), Some("namespace".into()), None, None]);
-            }
-        }
-    } else {
-        if existing.is_none() && !if_exists {
-            return Err(invalid("Catalog object does not exist"));
-        }
-        if let Some(i) = existing {
-            removed.push(i);
-        }
-        if namespace {
-            let prefix = format!("{id}$");
-            for i in 0..ids.len() {
-                if ids.value(i).starts_with(&prefix) {
-                    if database
-                        && ids.value(i) == format!("{id}$public")
-                        && kinds.value(i) == "namespace"
-                    {
-                        removed.push(i);
-                    } else {
-                        return Err(invalid("Namespace is not empty"));
-                    }
-                }
-            }
-        }
-    }
-    let keep = (0..ids.len())
-        .filter(|i| !removed.contains(i))
-        .map(|i| i as u32)
-        .collect();
-    Ok((batch, additions, keep, stage, updates, root_update))
+    Ok(())
+}
+
+fn new_row(id: String, kind: &str, metadata: Option<String>) -> [Option<String>; 4] {
+    [Some(id), Some(kind.into()), None, metadata]
 }
 
 fn identity_used(
@@ -573,3 +699,7 @@ fn identity_used(
             Some(path.as_slice()) != except && identity.is_some_and(|v| v.id == id)
         })
 }
+
+#[cfg(test)]
+#[path = "change_tests.rs"]
+mod tests;
