@@ -3,7 +3,11 @@
 //! Drops unregister only: physical reclamation is deliberately separate so a
 //! stale process can never delete a replacement table or a reader's snapshot.
 pub use super::change::CatalogChange;
-use super::{change::change_rows, options::ScopedStorage, LanceCatalog};
+use super::{
+    change::{change_rows, ChangedRows},
+    options::ScopedStorage,
+    LanceCatalog,
+};
 use crate::{
     external, invalid,
     recovery::{resolve_scoped_catalog, ScopedCatalogOperation},
@@ -176,8 +180,14 @@ async fn publish(
     {
         return Err(invalid("Catalog generation changed"));
     }
-    let (batch, mut additions, keep, stage, updates, root_update) =
-        change_rows(intent, change, storage, expected_owner).await?;
+    let ChangedRows {
+        batch,
+        mut additions,
+        keep,
+        stage,
+        updates,
+        root_update,
+    } = change_rows(intent, change, storage, expected_owner).await?;
     let mut count = 0;
     if stage {
         let root = intent
