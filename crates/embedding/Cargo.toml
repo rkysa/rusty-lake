@@ -12,6 +12,7 @@ async-trait.workspace = true
 arrow.workspace = true
 datafusion.workspace = true
 dotenvy = "0.15"
+futures.workspace = true
 rusty-bot-providers.workspace = true
 tokio-util = "0.7"
 serde.workspace = true

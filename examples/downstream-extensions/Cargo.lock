@@ -6340,6 +6340,7 @@ dependencies = [
  "async-trait",
  "datafusion",
  "dotenvy",
+ "futures",
  "rusty-bot-providers",
  "serde",
  "serde_json",
