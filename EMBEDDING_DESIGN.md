@@ -36,7 +36,7 @@ Initial configuration defaults: OpenAI `text-embedding-3-small`, 1536 dimensions
 
 ## Configuration and verification
 
-Executors read `.env` themselves (shell values win). Cache-specific settings are `EMBEDDING_CACHE_DATABASE` and `EMBEDDING_CACHE_PG_HOST/PORT/USER/PASSWORD`; corresponding existing PG settings are a development fallback. Current NoTls matches the development control backend. Automatic schema initialization currently requires DDL rights; production should provision schema and restricted role separately. There is no TTL configuration; the former `EMBEDDING_CACHE_TTL_SECONDS` setting is no longer read. Two HTTP calls per executor at once, each timeout 30 seconds; this is not fleet-wide rate limiting. Cache errors fail rather than silently bypassing it and charging for a request.
+Executors read `.env` themselves (shell values win). Cache-specific settings are `EMBEDDING_CACHE_DATABASE` and `EMBEDDING_CACHE_PG_HOST/PORT/USER/PASSWORD`; corresponding existing PG settings are a development fallback. Current NoTls matches the development control backend. Each process initializes the schema once, on its first cache use; restart it if the cache database is dropped or recreated. Automatic schema initialization currently requires DDL rights; production should provision schema and restricted role separately. There is no TTL configuration; the former `EMBEDDING_CACHE_TTL_SECONDS` setting is no longer read. Two HTTP calls per executor at once, each timeout 30 seconds; this is not fleet-wide rate limiting. Cache errors fail rather than silently bypassing it and charging for a request.
 
 Example after a matching cluster rollout:
 

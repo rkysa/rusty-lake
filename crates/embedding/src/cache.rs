@@ -1,7 +1,11 @@
 use crate::provider::{validate_vectors, EmbeddingProfile, EmbeddingProvider};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use tokio::sync::OnceCell;
 use tokio_postgres::NoTls;
+
+/// Set once this process has created or upgraded the cache schema.
+static INITIALIZED: OnceCell<()> = OnceCell::const_new();
 
 pub fn key(profile: &EmbeddingProfile, text: &str) -> String {
     let mut digest = Sha256::new();
@@ -9,12 +13,16 @@ pub fn key(profile: &EmbeddingProfile, text: &str) -> String {
     digest.update(serde_json::to_vec(&(profile, text)).expect("serializable profile"));
     format!("{:x}", digest.finalize())
 }
+/// The advisory lock that serializes work on one cache key.
+pub(crate) fn lock_id(key: &str) -> i64 {
+    i64::from_be_bytes(Sha256::digest(key.as_bytes())[..8].try_into().unwrap())
+}
 fn setting(suffix: &str) -> Option<String> {
     std::env::var(format!("EMBEDDING_CACHE_PG_{suffix}"))
         .ok()
         .or_else(|| std::env::var(format!("PG_{suffix}")).ok())
 }
-async fn connect() -> anyhow::Result<(tokio_postgres::Client, ConnectionTask)> {
+pub(crate) async fn connect() -> anyhow::Result<(tokio_postgres::Client, ConnectionTask)> {
     let mut config = tokio_postgres::Config::new();
     config.host(setting("HOST").unwrap_or_else(|| "localhost".into()));
     config.port(setting("PORT").unwrap_or_else(|| "5432".into()).parse()?);
@@ -72,7 +80,7 @@ pub(crate) async fn assert_test_timestamps_unchanged(
     Ok(())
 }
 
-struct ConnectionTask(tokio::task::JoinHandle<()>);
+pub(crate) struct ConnectionTask(tokio::task::JoinHandle<()>);
 impl Drop for ConnectionTask {
     fn drop(&mut self) {
         self.0.abort();
@@ -92,35 +100,47 @@ pub async fn embed(
         .await
         .map_err(|_| anyhow::anyhow!("embedding cache connection failed"))?;
     let result = async {
-        // Serialize only initialization, separately from per-key work.
-        let init = client.transaction().await?;
-        init.query_one("SELECT pg_advisory_xact_lock(1162691137, 1)", &[]).await?;
-        init.batch_execute(include_str!("cache.sql")).await?;
-        init.commit().await?;
+        INITIALIZED.get_or_try_init(|| async {
+            // Serialize only initialization, separately from per-key work.
+            let init = client.transaction().await?;
+            init.query_one("SELECT pg_advisory_xact_lock(1162691137, 1)", &[]).await?;
+            init.batch_execute(include_str!("cache.sql")).await?;
+            init.commit().await
+        }).await?;
         let tx = client.transaction().await?;
         let unique: BTreeMap<String, &String> = texts.iter().map(|text| (key(profile, text), text)).collect();
         let identity = serde_json::to_string(profile)?;
         let mut values = BTreeMap::new();
         let mut misses = Vec::new();
         // Sort lock IDs, not just hashes, to avoid advisory-lock deadlocks.
-        let mut locks: Vec<i64> = unique.keys().map(|k| i64::from_be_bytes(Sha256::digest(k.as_bytes())[..8].try_into().unwrap())).collect();
+        let mut locks: Vec<i64> = unique.keys().map(|k| lock_id(k)).collect();
         locks.sort_unstable(); locks.dedup();
-        for lock in locks { tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&lock]).await?; }
+        // One message, but a statement per lock: they run in order, each with its own timeout.
+        let acquire: String = locks.iter().map(|id| format!("SELECT pg_advisory_xact_lock({id});")).collect();
+        tx.batch_execute(&acquire).await?;
+        let keys: Vec<&String> = unique.keys().collect();
+        let rows = tx.query("SELECT cache_key, input_text, vector FROM erica_embedding.cache WHERE cache_key=ANY($1) AND profile=$2", &[&keys, &identity]).await?;
+        let mut stored: HashMap<String, (String, Vec<f32>)> = rows.iter().map(|row| (row.get(0), (row.get(1), row.get(2)))).collect();
         for (key, text) in &unique {
-            if let Some(row) = tx.query_opt("SELECT vector FROM erica_embedding.cache WHERE cache_key=$1 AND profile=$2 AND input_text=$3", &[key, &identity, text]).await? {
-                let vector: Vec<f32> = row.get(0);
-                validate_vectors(profile, 1, std::slice::from_ref(&vector))?;
-                values.insert(key.clone(), vector);
-            } else { misses.push((key.clone(), (*text).clone())); }
+            match stored.remove(key) {
+                Some((input, vector)) if input == **text => {
+                    validate_vectors(profile, 1, std::slice::from_ref(&vector))?;
+                    values.insert(key.clone(), vector);
+                }
+                _ => misses.push((key.clone(), (*text).clone())),
+            }
         }
         for batch in misses.chunks(64) {
+            let insert = tx.prepare("INSERT INTO erica_embedding.cache(cache_key,profile,input_text,vector,created_at,updated_at) VALUES($1,$2,$3,$4,clock_timestamp(),clock_timestamp()) ON CONFLICT(cache_key) DO UPDATE SET profile=excluded.profile,input_text=excluded.input_text,vector=excluded.vector,updated_at=excluded.updated_at").await?;
             let inputs: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
             let vectors = provider.embed_batch(profile, &inputs).await?;
             validate_vectors(profile, batch.len(), &vectors)?;
-            for ((key, text), vector) in batch.iter().zip(vectors) {
-                tx.execute("INSERT INTO erica_embedding.cache(cache_key,profile,input_text,vector,created_at,updated_at) VALUES($1,$2,$3,$4,clock_timestamp(),clock_timestamp()) ON CONFLICT(cache_key) DO UPDATE SET profile=excluded.profile,input_text=excluded.input_text,vector=excluded.vector,updated_at=excluded.updated_at", &[key,&identity,text,&vector]).await?;
-                values.insert(key.clone(), vector);
-            }
+            // Sent together, without waiting for each reply.
+            futures::future::try_join_all(batch.iter().zip(&vectors).map(|((key, text), vector)| {
+                let (tx, insert, identity) = (&tx, &insert, &identity);
+                async move { tx.execute(insert, &[key, identity, text, vector]).await }
+            })).await?;
+            values.extend(batch.iter().map(|(key, _)| key.clone()).zip(vectors));
         }
         tx.commit().await?;
         Ok::<_, anyhow::Error>(texts.iter().map(|text| values[&key(profile, text)].clone()).collect())

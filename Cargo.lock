@@ -6361,6 +6361,7 @@ dependencies = [
  "datafusion",
  "datafusion-proto",
  "dotenvy",
+ "futures",
  "rusty-bot-providers",
  "serde",
  "serde_json",

@@ -151,9 +151,7 @@ async fn worker_binding_does_not_change_wire_identity_and_rejects_mismatch() {
     assert!(runtime.embed(&profile, &[]).await.unwrap().is_empty());
 }
 
-#[tokio::test]
-#[ignore = "requires authorized development PostgreSQL; mock provider, no paid API requests"]
-async fn postgres_cache_old_rows_and_concurrent_miss() {
+fn isolated_cache() -> (EmbeddingProfile, MockProvider) {
     let mut profile = configured_profile().unwrap();
     profile.dimensions = 2;
     profile.scope = format!(
@@ -168,6 +166,13 @@ async fn postgres_cache_old_rows_and_concurrent_miss() {
         calls: AtomicUsize::new(0),
         inputs: AtomicUsize::new(0),
     };
+    (profile, mock)
+}
+
+#[tokio::test]
+#[ignore = "requires authorized development PostgreSQL; mock provider, no paid API requests"]
+async fn postgres_cache_old_rows_and_concurrent_miss() {
+    let (profile, mock) = isolated_cache();
     let texts: Vec<String> = (0..70)
         .map(|i| format!("input {i}"))
         .chain(std::iter::once("input 0".into()))
@@ -202,5 +207,90 @@ async fn postgres_cache_old_rows_and_concurrent_miss() {
     assert_eq!(mock.calls.load(Ordering::SeqCst), 4);
     assert_eq!(mock.inputs.load(Ordering::SeqCst), 140);
     // Remove only rows belonging to this isolated test scope. Not a retention cleaner.
+    cache::delete_test_profile(&profile).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires authorized development PostgreSQL; mock provider, no paid API requests"]
+async fn postgres_cache_initializes_once_and_replaces_other_text() {
+    let (profile, mock) = isolated_cache();
+    let texts = ["one".to_string(), "three".to_string()];
+    let first = cache::embed(&profile, &texts, &mock).await.unwrap();
+    let (mut client, _connection) = cache::connect().await.unwrap();
+    // Later calls neither wait for another process's initialization nor repeat it.
+    let init = client.transaction().await.unwrap();
+    init.query_one("SELECT pg_advisory_xact_lock(1162691137, 1)", &[])
+        .await
+        .unwrap();
+    let cached = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        cache::embed(&profile, &texts, &mock),
+    )
+    .await
+    .expect("a cached call waited for initialization");
+    assert_eq!(cached.unwrap(), first);
+    init.rollback().await.unwrap();
+    assert_eq!(mock.inputs.load(Ordering::SeqCst), 2);
+    // A stored row counts as a hit only for exactly the same text.
+    let key = cache::key(&profile, "one");
+    let changed = client
+        .execute(
+            "UPDATE erica_embedding.cache SET input_text='other', vector='{9,9}' WHERE cache_key=$1",
+            &[&key],
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    for _ in 0..2 {
+        assert_eq!(cache::embed(&profile, &texts, &mock).await.unwrap(), first);
+        assert_eq!(mock.inputs.load(Ordering::SeqCst), 3);
+    }
+    cache::delete_test_profile(&profile).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires authorized development PostgreSQL; mock provider, no paid API requests"]
+async fn postgres_cache_takes_locks_in_ascending_order() {
+    let (profile, mock) = isolated_cache();
+    let texts: Vec<String> = (0..70).map(|i| format!("input {i}")).collect();
+    let mut locks: Vec<i64> = texts
+        .iter()
+        .map(|text| cache::lock_id(&cache::key(&profile, text)))
+        .collect();
+    locks.sort_unstable();
+    let (mut client, _connection) = cache::connect().await.unwrap();
+    let (observer, _observer_connection) = cache::connect().await.unwrap();
+    // While one key is held elsewhere, a caller must hold exactly the keys before it.
+    for blocked in [0, 35, 69] {
+        let holder = client.transaction().await.unwrap();
+        holder
+            .query_one("SELECT pg_advisory_xact_lock($1)", &[&locks[blocked]])
+            .await
+            .unwrap();
+        let observe = async {
+            loop {
+                let waiting = observer
+                    .query_opt(
+                        "SELECT ARRAY(SELECT (classid::bigint << 32) | objid::bigint FROM pg_locks held WHERE locktype='advisory' AND granted AND held.pid=waiter.pid ORDER BY 1) \
+                         FROM pg_locks waiter WHERE locktype='advisory' AND NOT granted AND (classid::bigint << 32) | objid::bigint = $1",
+                        &[&locks[blocked]],
+                    )
+                    .await
+                    .unwrap();
+                if let Some(row) = waiting {
+                    return row.get::<_, Vec<i64>>(0);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let release = async {
+            let held = tokio::time::timeout(std::time::Duration::from_secs(5), observe).await;
+            holder.rollback().await.unwrap();
+            held.expect("no caller waited for the held key")
+        };
+        let (embedded, held) = tokio::join!(cache::embed(&profile, &texts, &mock), release);
+        assert_eq!(embedded.unwrap().len(), 70);
+        assert_eq!(held, locks[..blocked]);
+    }
     cache::delete_test_profile(&profile).await.unwrap();
 }
