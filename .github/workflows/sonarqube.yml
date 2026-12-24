@@ -1,0 +1,111 @@
+name: SonarQube
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sonarqube:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build dependencies
+        # Lance imports the standard .proto files.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libprotobuf-dev protobuf-compiler
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy, llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run Clippy
+        # Clippy reports a warning once per build target. Keep one per location.
+        # bash enables pipefail, so a failed Clippy run fails this step.
+        shell: bash
+        run: |
+          cargo clippy --locked --workspace --all-targets --message-format=json |
+            jq -c 'select(.reason == "compiler-message" and .message.spans[0] != null)' |
+            jq -sc 'unique_by([.message.code.code, .message.spans[0].file_name, .message.spans[0].line_start, .message.spans[0].column_start])[]' \
+            > clippy-report.json
+
+      - name: Start disposable PostgreSQL
+        run: |
+          password=$(openssl rand -hex 16)
+          echo "::add-mask::$password"
+          for prefix in PG EMBEDDING_CACHE_PG; do
+            {
+              echo "${prefix}_HOST=127.0.0.1"
+              echo "${prefix}_PORT=55432"
+              echo "${prefix}_USER=postgres"
+              echo "${prefix}_PASSWORD=$password"
+            } >> "$GITHUB_ENV"
+          done
+          docker run --detach --name test-postgres --publish 127.0.0.1:55432:5432 \
+            --env POSTGRES_PASSWORD="$password" postgres:17-alpine
+          timeout 60 sh -c 'until docker exec test-postgres pg_isready -U postgres -h 127.0.0.1; do sleep 1; done'
+
+      - name: Run tests with coverage
+        # The ignored controller and embedding tests need PostgreSQL or local TLS,
+        # and some need their own empty database. Skipped: one test that needs a
+        # separate scheduler and one that needs the recovery-test-hooks feature.
+        run: |
+          cargo llvm-cov --locked --workspace --no-report
+          ignored="cargo llvm-cov --locked -p controller -p rusty-lake-embedding --no-report --"
+          n=0
+          for test in $($ignored --ignored --list --format terse | sed -n 's/: test$//p' |
+            grep -vE 'protected_reads_wait_for_catalog_recovery|writes_finish_or_settle_when_clients_and_owners_go_away'); do
+            n=$((n + 1))
+            database="scoped_journal_test_$n"
+            docker exec test-postgres createdb -U postgres "$database"
+            ERICA_TEST_CONTROL_DATABASE="$database" EMBEDDING_CACHE_DATABASE="$database" \
+              $ignored --ignored --exact "$test"
+          done
+          test "$n" -gt 0
+          cargo llvm-cov report --lcov --output-path lcov.info
+
+      - name: SonarQube scan (pull request)
+        if: github.event_name == 'pull_request'
+        uses: sonarsource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.pullrequest.key=${{ github.event.pull_request.number }}
+            -Dsonar.pullrequest.branch=${{ github.event.pull_request.head.ref }}
+            -Dsonar.pullrequest.base=${{ github.event.pull_request.base.ref }}
+
+      - name: SonarQube scan (branch)
+        if: github.event_name != 'pull_request'
+        uses: sonarsource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+      - name: SonarQube quality gate
+        uses: sonarsource/sonarqube-quality-gate-action@7a5fffe8e523c40e0c740b6bc2712ab503e52efa # v1.2.1
+        timeout-minutes: 10
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
