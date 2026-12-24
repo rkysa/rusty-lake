@@ -115,8 +115,9 @@ pub async fn embed(
         // Sort lock IDs, not just hashes, to avoid advisory-lock deadlocks.
         let mut locks: Vec<i64> = unique.keys().map(|k| lock_id(k)).collect();
         locks.sort_unstable(); locks.dedup();
-        // PostgreSQL evaluates volatile functions after ORDER BY, so in this order.
-        tx.query("SELECT pg_advisory_xact_lock(id) FROM unnest($1::bigint[]) AS id ORDER BY id", &[&locks]).await?;
+        // One message, but a statement per lock: they run in order, each with its own timeout.
+        let acquire: String = locks.iter().map(|id| format!("SELECT pg_advisory_xact_lock({id});")).collect();
+        tx.batch_execute(&acquire).await?;
         let keys: Vec<&String> = unique.keys().collect();
         let rows = tx.query("SELECT cache_key, input_text, vector FROM erica_embedding.cache WHERE cache_key=ANY($1) AND profile=$2", &[&keys, &identity]).await?;
         let mut stored: HashMap<String, (String, Vec<f32>)> = rows.iter().map(|row| (row.get(0), (row.get(1), row.get(2)))).collect();
