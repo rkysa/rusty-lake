@@ -196,6 +196,10 @@ fn summary(result: Result<ChangedRows>) -> String {
             return message.replace("Error during planning", "error");
         }
     };
+    assert!(
+        rows.keep.is_sorted_by(|a, b| a < b),
+        "retained rows must stay in order, once each"
+    );
     let ids = ownership::strings(&rows.batch, "object_id").unwrap();
     let kinds = ownership::strings(&rows.batch, "object_type").unwrap();
     let mut parts = vec![];
