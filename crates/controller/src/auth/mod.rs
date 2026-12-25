@@ -42,6 +42,9 @@ pub(crate) use password::valid_username;
 pub use password::MAX_PASSWORD;
 pub use store::SessionStore;
 
+/// How long a login waits for a password check to finish when all are busy.
+const LOGIN_SLOT_WAIT: Duration = Duration::from_secs(2);
+
 pub(crate) struct SessionLimits {
     pub(crate) ttl: Duration,
     pub(crate) max_sessions: usize,
@@ -267,13 +270,13 @@ impl Auth {
         }
         let username = std::str::from_utf8(name).map_err(|_| invalid())?.to_owned();
         let password = std::str::from_utf8(password).map_err(|_| invalid())?;
-        let permit = self
-            .password_checks
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                Status::resource_exhausted("Too many concurrent login attempts; retry later")
-            })?;
+        let permit = tokio::time::timeout(
+            LOGIN_SLOT_WAIT,
+            self.password_checks.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| Status::resource_exhausted("Too many concurrent login attempts; retry later"))?
+        .map_err(|_| Status::internal("Login verification failed"))?;
         let (account, verifier) = match &self.users {
             Users::ScopedIdentity { provider, .. } => {
                 let (id, credential) = provider.verify_login(&username, password).await?;

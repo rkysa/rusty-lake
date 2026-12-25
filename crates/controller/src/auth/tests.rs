@@ -325,3 +325,41 @@ mod shared {
         );
     }
 }
+
+#[tokio::test]
+async fn login_waits_briefly_for_a_password_check_slot() -> anyhow::Result<()> {
+    let users = HashMap::from([(
+        "alice".to_owned(),
+        Arc::new(password::Verifier::derive(b"correct")?),
+    )]);
+    let auth = Auth::new(
+        Users::File(users),
+        SessionLimits {
+            ttl: Duration::from_secs(900),
+            max_sessions: 2,
+            max_password_checks: 2,
+        },
+    )?;
+    let mut headers = MetadataMap::new();
+    let basic = format!("Basic {}", STANDARD.encode("alice:correct"));
+    headers.insert("authorization", basic.parse()?);
+
+    let taken = auth.password_checks.clone().acquire_many_owned(2).await?;
+    let waiting = {
+        let (auth, headers) = (auth.clone(), headers.clone());
+        tokio::spawn(async move { auth.login(&headers).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished());
+    drop(taken);
+    waiting.await??;
+
+    let _taken = auth.password_checks.clone().acquire_many_owned(2).await?;
+    let refused = tokio::time::timeout(
+        LOGIN_SLOT_WAIT + Duration::from_secs(2),
+        auth.login(&headers),
+    )
+    .await?;
+    assert_eq!(refused.unwrap_err().code(), tonic::Code::ResourceExhausted);
+    Ok(())
+}

@@ -68,6 +68,8 @@ Connect, reuse the connection for your work, and close it when done. Clients usi
 | `--auth-max-sessions` | 1024 | Active login sessions, not TCP connections |
 | `--auth-max-password-checks` | 2 | Concurrent password verifications |
 
+When all password checks are busy, a login waits up to two seconds for one before it is refused with "Too many concurrent login attempts". The limit protects the server from the cost of password checks, but anyone who can reach the endpoint can keep them busy with wrong passwords. On an exposed endpoint, limit login attempts per client at the firewall or load balancer. Existing sessions are not affected.
+
 ## Manage users over Flight SQL
 
 A managed administrator can run `SHOW USERS` as a query and the following commands as updates:
