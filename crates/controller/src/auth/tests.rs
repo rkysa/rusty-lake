@@ -1,3 +1,5 @@
+use futures::FutureExt;
+
 use super::*;
 
 #[tokio::test]
@@ -345,14 +347,10 @@ async fn login_waits_briefly_for_a_password_check_slot() -> anyhow::Result<()> {
     headers.insert("authorization", basic.parse()?);
 
     let taken = auth.password_checks.clone().acquire_many_owned(2).await?;
-    let waiting = {
-        let (auth, headers) = (auth.clone(), headers.clone());
-        tokio::spawn(async move { auth.login(&headers).await })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!waiting.is_finished());
+    let mut waiting = std::pin::pin!(auth.login(&headers));
+    assert!(waiting.as_mut().now_or_never().is_none());
     drop(taken);
-    waiting.await??;
+    waiting.await?;
 
     let _taken = auth.password_checks.clone().acquire_many_owned(2).await?;
     let refused = tokio::time::timeout(
