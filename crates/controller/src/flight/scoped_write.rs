@@ -514,11 +514,7 @@ impl SqlService {
         Ok(())
     }
 
-    pub(super) async fn current_scoped_caller(
-        &self,
-        caller: &Caller,
-        write: &Arc<WarehouseWrite>,
-    ) -> Result<Caller, Status> {
+    pub(super) async fn recheck_caller(&self, caller: &Caller) -> Result<Caller, Status> {
         let session = caller
             .session
             .ok_or_else(|| Status::unauthenticated("Session required"))?;
@@ -526,10 +522,18 @@ impl SqlService {
             .auth
             .as_ref()
             .ok_or_else(|| Status::unauthenticated("Session required"))?;
+        auth.recheck_session(session).await
+    }
+
+    pub(super) async fn current_scoped_caller(
+        &self,
+        caller: &Caller,
+        write: &Arc<WarehouseWrite>,
+    ) -> Result<Caller, Status> {
         // The request could have waited for its payload or a busy lane. Fetch
         // current grants before authorizing both a new write and a replay.
-        let caller = auth.recheck_session(session).await?;
-        if !Arc::ptr_eq(write, &bound_write_state(&caller)?) {
+        let caller = self.recheck_caller(caller).await?;
+        if !Arc::ptr_eq(write, &scoped_write_state(&caller)?) {
             return Err(Status::permission_denied(
                 "Warehouse journal binding changed",
             ));
@@ -558,15 +562,7 @@ impl SqlService {
     }
 }
 
-/// The caller's warehouse write state for a new write. Refused once this
-/// journal owner has begun shutting down.
 pub(super) fn scoped_write_state(caller: &Caller) -> Result<Arc<WarehouseWrite>, Status> {
-    let write = bound_write_state(caller)?;
-    write.journal.admitting()?;
-    Ok(write)
-}
-
-fn bound_write_state(caller: &Caller) -> Result<Arc<WarehouseWrite>, Status> {
     SqlService::warehouse_reader(caller)?
         .write_state
         .clone()

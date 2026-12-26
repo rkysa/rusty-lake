@@ -1,6 +1,7 @@
-//! Journaled writes that this journal owner is still running. A pending
-//! operation without a lease here has no live writer, so it may be settled.
-//! Shutdown closes admission and waits for the running writes to finish.
+//! Write requests that this frontend has accepted, and the journaled writes it
+//! is still running. A pending operation without a lease here has no live
+//! writer, so it may be settled. Shutdown refuses new requests and waits until
+//! the accepted ones are answered and the running writes have finished.
 use std::{
     collections::HashMap,
     future::Future,
@@ -19,8 +20,23 @@ pub(crate) struct LiveWrites {
 
 #[derive(Default)]
 struct State {
+    /// Shutdown has begun: refuse new requests, but let accepted ones finish.
+    draining: bool,
+    /// The drain is over: no journaled write may start any more.
     closed: bool,
+    accepted: usize,
     running: HashMap<String, watch::Receiver<()>>,
+}
+
+/// Held from the arrival of a write request until it is answered. This also
+/// covers a write that is still being prepared or that another frontend runs.
+pub(crate) struct AcceptedWrite(Arc<LiveWrites>);
+
+impl Drop for AcceptedWrite {
+    fn drop(&mut self) {
+        self.0.state().accepted -= 1;
+        self.0.released.notify_waiters();
+    }
 }
 
 /// Held from before the pending record is inserted until the write ends.
@@ -48,8 +64,22 @@ impl LiveWrites {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Register a write before its pending record exists. Fails once
-    /// shutdown has begun, before anything was recorded or executed.
+    /// Count a write request. Refused once shutdown has begun.
+    pub(crate) fn accept(self: &Arc<Self>) -> Result<AcceptedWrite, Status> {
+        let mut state = self.state();
+        if state.draining {
+            return Err(shutting_down());
+        }
+        state.accepted += 1;
+        Ok(AcceptedWrite(self.clone()))
+    }
+
+    pub(crate) fn draining(&self) -> bool {
+        self.state().draining
+    }
+
+    /// Register a write before its pending record exists. Fails once the
+    /// drain is over, before anything was recorded or executed.
     pub(crate) fn lease(self: &Arc<Self>, id: &str) -> Result<WriteLease, Status> {
         let mut state = self.state();
         if state.closed {
@@ -62,14 +92,6 @@ impl LiveWrites {
             id: id.to_owned(),
             _done: done,
         })
-    }
-
-    /// Refuse a new write early once shutdown has begun.
-    pub(crate) fn admitting(&self) -> Result<(), Status> {
-        match self.state().closed {
-            true => Err(shutting_down()),
-            false => Ok(()),
-        }
     }
 
     pub(crate) fn is_live(&self, id: &str) -> bool {
@@ -85,23 +107,31 @@ impl LiveWrites {
         })
     }
 
-    /// Stop admitting writes, then wait up to `limit` for running ones.
-    /// Returns whether every running write finished.
+    /// Refuse new requests, then wait up to `limit` for the accepted and
+    /// running ones. Returns whether they all finished.
     pub(crate) async fn drain(&self, limit: Duration) -> bool {
-        self.state().closed = true;
-        tokio::time::timeout(limit, async {
+        self.state().draining = true;
+        let finished = tokio::time::timeout(limit, async {
             loop {
                 let released = self.released.notified();
                 tokio::pin!(released);
                 released.as_mut().enable();
-                if self.state().running.is_empty() {
+                if self.close_if_idle() {
                     return;
                 }
                 released.await;
             }
         })
         .await
-        .is_ok()
+        .is_ok();
+        self.state().closed = true;
+        finished
+    }
+
+    fn close_if_idle(&self) -> bool {
+        let mut state = self.state();
+        state.closed = state.accepted == 0 && state.running.is_empty();
+        state.closed
     }
 }
 
@@ -116,11 +146,9 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn drain_waits_for_running_writes_and_refuses_new_ones() {
+    async fn drain_waits_for_accepted_and_running_writes_and_refuses_new_ones() {
         let writes = Arc::new(LiveWrites::default());
-        let lease = writes.lease("a").unwrap();
-        assert!(writes.is_live("a"));
-        let finished = writes.finished("a").unwrap();
+        let accepted = writes.accept().unwrap();
         let drained = tokio::spawn({
             let writes = writes.clone();
             async move { writes.drain(Duration::from_secs(5)).await }
@@ -128,15 +156,25 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!drained.is_finished());
         assert_eq!(
-            writes.lease("b").unwrap_err().code(),
+            writes.accept().err().unwrap().code(),
             tonic::Code::Unavailable
         );
-        assert!(writes.admitting().is_err());
+        // An accepted write may still start, and outlive its client.
+        let lease = writes.lease("a").unwrap();
+        assert!(writes.is_live("a"));
+        let finished = writes.finished("a").unwrap();
+        drop(accepted);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!drained.is_finished());
         drop(lease);
         finished.await;
         assert!(drained.await.unwrap());
         assert!(!writes.is_live("a"));
         assert!(writes.finished("a").is_none());
+        assert_eq!(
+            writes.lease("b").unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
     }
 
     #[tokio::test]

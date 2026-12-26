@@ -51,6 +51,13 @@ fn insert(value: i64) -> String {
     format!("INSERT INTO erica.public.orders VALUES ({value})")
 }
 
+fn insert_through(
+    mut client: Client,
+    value: i64,
+) -> tokio::task::JoinHandle<Result<i64, FlightError>> {
+    tokio::spawn(async move { client.execute_update(insert(value), None).await })
+}
+
 async fn check() -> Result<()> {
     let dir = PathBuf::from(
         std::env::var("ERICA_INDEX_TEST_CONTROL").context("set ERICA_INDEX_TEST_CONTROL")?,
@@ -83,16 +90,17 @@ async fn check() -> Result<()> {
         catalog: &catalog,
     };
     let (mut endpoints, mut addresses, mut stops) = (Vec::new(), Vec::new(), Vec::new());
-    for _ in 0..3 {
+    let mut serving = Vec::new();
+    for _ in 0..4 {
         let port = free_port()?;
         let server = frontend.start(postgres().await?, port).await?;
         endpoints.push(endpoint(&server, ca.clone())?);
         addresses.push(format!("https://localhost:{port}"));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         stops.push(Some(stop));
-        services.spawn(server.serve(async {
+        serving.push(services.spawn(server.serve(async {
             let _ = stopped.await;
-        }));
+        })));
     }
     let owner = async || -> Result<usize> {
         let address: Option<String> = supervisor
@@ -156,41 +164,69 @@ async fn check() -> Result<()> {
     assert_eq!(values_for_sql(&mut alice, READ).await?, [41, 42, 43]);
     assert_eq!(pending().await?, 0);
 
-    // 2. The owner gets SIGTERM during a forwarded write. It refuses new
-    // writes, finishes the running one, then hands over ownership.
+    // 2. The owner gets SIGTERM during a forwarded write, while another write
+    // still waits for the table. It refuses new writes, finishes both, then
+    // hands over ownership. Writes sent to the standbys meanwhile wait for the
+    // next owner, also on the standby that becomes it. No client has to retry.
     gate.arm()?;
     let request = Uuid::new_v4().to_string();
-    let mut writer = client(1, &request).await?;
-    let write = tokio::spawn(async move { writer.execute_update(insert(44), None).await });
+    let mut accepted = vec![insert_through(client(1, &request).await?, 44)];
     gate.held().await?;
+    let id = || Uuid::new_v4().to_string();
+    accepted.push(insert_through(client(0, &id()).await?, 45));
+    // Nothing outside the owner shows a queued write; give it ample time.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let _ = stops[0].take().context("stop")?.send(());
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let mut late = client(0, &Uuid::new_v4().to_string()).await?;
+    let mut late = client(0, &id()).await?;
     expect_code(
         late.execute_update(insert(0), None).await,
         Code::Unavailable,
     )?;
+    for standby in 1..4 {
+        accepted.push(insert_through(
+            client(standby, &id()).await?,
+            45 + standby as i64,
+        ));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(owner().await?, 0, "ownership is held while draining");
     gate.release()?;
-    assert_eq!(write.await??, 1);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while owner().await? == 0 {
-        ensure!(tokio::time::Instant::now() < deadline, "no takeover");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    for write in accepted {
+        assert_eq!(write.await??, 1);
     }
     let next = owner().await?;
-    let other = 3 - next;
+    assert_ne!(next, 0, "another frontend took over");
+    let mut standbys = (1..4).filter(|frontend| *frontend != next);
+    let (forwarder, other) = (standbys.next().unwrap(), standbys.next().unwrap());
     let mut retry = client(other, &request).await?;
     assert_eq!(retry.execute_update(insert(44), None).await?, 1);
-    assert_eq!(values_for_sql(&mut alice, READ).await?, [41, 42, 43, 44]);
+    let written: Vec<i64> = (41..=48).collect();
+    assert_eq!(values_for_sql(&mut alice, READ).await?, written);
     assert_eq!(pending().await?, 0);
+    // Only `other` survives the steps below.
+    let mut alice = client(other, &id()).await?;
 
-    // 3. The owner dies during a forwarded write: its database session ends
+    // 3. A standby gets SIGTERM while it forwards a write. It keeps serving
+    // until its client has the answer, longer than it waits for connections.
+    gate.arm()?;
+    let write = insert_through(client(forwarder, &id()).await?, 49);
+    gate.held().await?;
+    let _ = stops[forwarder].take().context("stop")?.send(());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(
+        !serving[forwarder].is_finished(),
+        "a stopping standby waits for the write it forwards"
+    );
+    gate.release()?;
+    assert_eq!(write.await??, 1);
+
+    // 4. The owner dies during a forwarded write: its database session ends
     // while the commit is held. The next owner fences the unpublished write.
     gate.arm()?;
     let request = Uuid::new_v4().to_string();
     let mut writer = client(other, &request).await?;
-    let write = tokio::spawn(async move { writer.execute_update(insert(45), None).await });
+    let write = tokio::spawn(async move { writer.execute_update(insert(50), None).await });
     gate.held().await?;
     let pid: i32 = supervisor
         .query_one(
@@ -205,7 +241,7 @@ async fn check() -> Result<()> {
     let mut retry = client(other, &request).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let answer = loop {
-        match retry.execute_update(insert(45), None).await {
+        match retry.execute_update(insert(50), None).await {
             Err(FlightError::Tonic(status))
                 if status.code() == Code::Unavailable && tokio::time::Instant::now() < deadline =>
             {
@@ -220,12 +256,15 @@ async fn check() -> Result<()> {
     // The held commit can no longer publish.
     gate.release()?;
     assert!(write.await?.is_err());
-    expect_code(retry.execute_update(insert(45), None).await, Code::Aborted)?;
-    assert_eq!(values_for_sql(&mut alice, READ).await?, [41, 42, 43, 44]);
+    expect_code(retry.execute_update(insert(50), None).await, Code::Aborted)?;
+    assert_eq!(
+        values_for_sql(&mut alice, READ).await?,
+        (41..=49).collect::<Vec<_>>()
+    );
 
     // Writes and namespace changes work again.
     let mut writer = client(other, &Uuid::new_v4().to_string()).await?;
-    assert_eq!(writer.execute_update(insert(46), None).await?, 1);
+    assert_eq!(writer.execute_update(insert(51), None).await?, 1);
     let batch = RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![1])) as _)])?;
     let ingest = CommandStatementIngest {
         table_definition_options: Some(TableDefinitionOptions {
@@ -245,7 +284,7 @@ async fn check() -> Result<()> {
     );
     assert_eq!(
         values_for_sql(&mut alice, READ).await?,
-        [41, 42, 43, 44, 46]
+        (41..=49).chain([51]).collect::<Vec<_>>()
     );
     services.abort_all();
     Ok(())

@@ -131,7 +131,7 @@ impl SqlService {
         command: CommandStatementUpdate,
         mut request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
-        let caller = crate::auth::Caller::of(&request);
+        let mut caller = crate::auth::Caller::of(&request);
         if command.transaction_id.is_some() {
             return Err(Status::unimplemented("Transactions are not supported"));
         }
@@ -158,9 +158,11 @@ impl SqlService {
         }
         let request_id = client_request_id(request.metadata())?;
         if self.forwards(&caller) {
-            return self
-                .forward_update(&command.query, request.metadata())
-                .await;
+            let forwarded = self.forward_update(&command.query, request.metadata());
+            if let Some(rows) = forwarded.await? {
+                return Ok(rows);
+            }
+            caller = self.after_takeover(&caller).await?;
         }
         self.dispatch_update(&command.query, request_id, caller)
             .await
@@ -394,7 +396,7 @@ impl SqlService {
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
         let request_id = client_request_id(request.metadata())?;
-        let caller = crate::auth::Caller::of(&request);
+        let mut caller = crate::auth::Caller::of(&request);
         let sql = match self.prepared(&command.prepared_statement_handle, caller.session)? {
             ResultPlan::UserUpdate(change) => {
                 reject_admin_request_id(request_id.as_deref())?;
@@ -452,7 +454,10 @@ impl SqlService {
             .map_err(|_| Status::deadline_exceeded("Prepared update input timed out"))??;
         if self.forwards(&caller) {
             // The owner runs the saved SQL as a statement update.
-            return self.forward_update(&sql, &metadata).await;
+            if let Some(rows) = self.forward_update(&sql, &metadata).await? {
+                return Ok(rows);
+            }
+            caller = self.after_takeover(&caller).await?;
         }
         self.dispatch_update(&sql, request_id, caller).await
     }

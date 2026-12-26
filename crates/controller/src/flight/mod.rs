@@ -49,6 +49,7 @@ use crate::{
     auth::{Auth, Caller},
     authorization::warehouse_sql::WarehouseGrantOptions,
     configuration::App,
+    control::live_writes::{AcceptedWrite, LiveWrites},
     warehouse::TableOwnerResolver,
 };
 use handles::Handle;
@@ -82,6 +83,8 @@ pub(crate) struct SqlService {
     pub(crate) warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
     pub(crate) warehouse_grants: WarehouseGrantOptions,
     pub(crate) forwarding: Option<Arc<forward::Forwarding>>,
+    /// Set with PostgreSQL journals, where shutdown hands over ownership.
+    pub(crate) live_writes: Option<Arc<LiveWrites>>,
     auth: Option<Arc<Auth>>,
     namespace_preview: bool,
     pub(super) tickets: Arc<Mutex<HashMap<String, Handle>>>,
@@ -116,6 +119,7 @@ impl SqlService {
             warehouse_access_admin: None,
             warehouse_grants: WarehouseGrantOptions::default(),
             forwarding: None,
+            live_writes: None,
             auth: None,
             namespace_preview: false,
             tickets: Default::default(),
@@ -123,6 +127,14 @@ impl SqlService {
             writes: Default::default(),
             namespace_gate: Default::default(),
         }
+    }
+
+    /// Shutdown waits for this write request until the result is dropped.
+    fn accept_write(&self) -> Result<Option<AcceptedWrite>, Status> {
+        self.live_writes
+            .as_ref()
+            .map(|writes| writes.accept())
+            .transpose()
     }
 
     pub(crate) fn with_auth(mut self, auth: Option<Arc<Auth>>) -> Self {
@@ -207,6 +219,7 @@ impl FlightSqlService for SqlService {
         command: CommandStatementUpdate,
         request: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        let _accepted = self.accept_write()?;
         self.update_statement(command, request).await
     }
 
@@ -216,6 +229,7 @@ impl FlightSqlService for SqlService {
         request: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
         Caller::of(&request).reject_catalog_free()?;
+        let _accepted = self.accept_write()?;
         self.ingest_statement(command, request).await
     }
 
@@ -225,6 +239,7 @@ impl FlightSqlService for SqlService {
         request: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
         Caller::of(&request).reject_catalog_free()?;
+        let _accepted = self.accept_write()?;
         self.prepared_update(command, request).await
     }
 

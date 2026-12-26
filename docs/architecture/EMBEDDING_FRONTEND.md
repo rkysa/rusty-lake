@@ -109,7 +109,7 @@ To run several frontends against one journal database, enable PostgreSQL journal
 - The first frontend to take the session lock owns the journals and records its address and a new epoch. The others start as standbys, serve reads, and check the lock every two seconds.
 - A standby forwards warehouse `StatementUpdate`, prepared updates and ingestion uploads to the owner with the caller's token and `erica-request-id`. The owner rebuilds the session from the shared store and applies its usual authorization, journal and request-identity checks, so retrying with the same request ID runs the write once. Results and errors return unchanged.
 - A forwarded update is retried for up to 30 seconds only when nothing ran: no owner is recorded, the owner cannot be reached, or the request reached another standby. An upload is never replayed; a client stream error cancels the forwarded call. Catalog-free SQL and reads are never forwarded.
-- When the owner's database session ends, the owner stops serving and a standby takes over. Its existing sessions gain the journal on their next request. Takeover follows the rules above: stop old processes and their workers before relying on a new owner.
+- When the owner's database session ends, the owner stops serving and a standby takes over. Its existing sessions gain the journal on their next request, and a write that was waiting for an owner there runs locally after a fresh permission check. Takeover follows the rules above: stop old processes and their workers before relying on a new owner.
 - Recovery statements are updates, so standbys forward them. `SHOW WRITE OPERATIONS` is a query and runs only on the owner; on a standby it fails because the session has no journal.
 
 To upgrade an existing journal database, run this as the migration role before enabling forwarding. Frontends without forwarding ignore the column.
@@ -131,9 +131,15 @@ When the owner opens a warehouse, before a namespace change, and when a request 
 
 Catalog changes, drops, index and maintenance operations, and table ownership transfers keep the existing rule: only commit evidence settles them.
 
-### Shut down the journal owner
+### Shut down a frontend
 
-`FrontendServer::serve(shutdown)` drains writes when `shutdown` resolves (the OSS server listens for Ctrl-C and SIGTERM). The journal owner refuses new writes with a retryable `UNAVAILABLE`, which a forwarding standby retries against the next owner. It keeps serving while writes that already started finish and record their outcome, for at most the execution timeout plus 20 seconds. It then stops serving, waits at most five more seconds for open requests, and returns, which releases journal ownership. A write runs to completion even when its client or forwarding frontend disconnects; a retry with the same request ID waits for it and returns the result.
+With PostgreSQL journals, `FrontendServer::serve(shutdown)` drains writes when `shutdown` resolves (the OSS server listens for Ctrl-C and SIGTERM). The journal owner and standbys behave alike:
+
+1. The frontend refuses new updates and uploads with a retryable `UNAVAILABLE`. A forwarding standby retries a refused update against the next owner. A stopping standby no longer takes over ownership.
+2. It keeps serving until every write it already accepted is answered, for at most the execution timeout plus 20 seconds. This includes writes still being prepared, waiting for a table, or forwarded to the owner.
+3. It stops serving, waits at most five more seconds for open requests, and returns, which releases journal ownership.
+
+A write that has started runs to completion even when its client or forwarding frontend disconnects; a retry with the same request ID waits for it and returns the result. A client that connects or signs in to a frontend while it stops can still lose its connection and should reconnect.
 
 Allow the execution timeout plus 30 seconds for termination, for example `terminationGracePeriodSeconds: 90` with the default 60-second timeout. If the process is killed earlier, the next owner settles its writes as described above.
 
