@@ -1,7 +1,7 @@
 //! PostgreSQL persistence for scoped catalogs. One non-reconnecting session owns
 //! the deployment. No database transaction spans a catalog or worker call.
 use super::*;
-use crate::control::Control;
+use crate::control::{live_writes::LiveWrites, Control};
 use anyhow::ensure;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -16,7 +16,7 @@ pub(crate) struct Owner {
     deadline: Duration,
     /// The journal schema can record that a write can never publish.
     fencing: bool,
-    live: Arc<crate::control::live_writes::LiveWrites>,
+    pub(crate) live: Arc<LiveWrites>,
 }
 
 pub(crate) struct PgJournal {
@@ -45,6 +45,8 @@ pub(crate) enum Writer {
 pub(crate) struct Ownership {
     owner: std::sync::OnceLock<Arc<Owner>>,
     standby: Option<Standby>,
+    /// Shared with the owner, also when a standby takes over.
+    live: Arc<LiveWrites>,
 }
 
 struct Standby {
@@ -60,6 +62,7 @@ impl Ownership {
     pub(crate) async fn claim(client: Client) -> anyhow::Result<Arc<Self>> {
         let owner = Owner::claim(client).await?;
         Ok(Arc::new(Self {
+            live: owner.live.clone(),
             owner: owner.into(),
             standby: None,
         }))
@@ -79,6 +82,7 @@ impl Ownership {
                 address,
                 fencing,
             }),
+            live: Default::default(),
         };
         ownership.try_take_over().await?;
         Ok(Arc::new(ownership))
@@ -88,13 +92,9 @@ impl Ownership {
         self.owner.get().cloned()
     }
 
-    /// Stop admitting writes and wait up to `limit` for the running ones
-    /// to record their outcome. Returns whether they all finished.
-    pub(crate) async fn drain(&self, limit: Duration) -> bool {
-        match self.owner() {
-            Some(owner) => owner.drain(limit).await,
-            None => true,
-        }
+    /// The writes this frontend accepted or runs, as owner or standby.
+    pub(crate) fn live_writes(&self) -> Arc<LiveWrites> {
+        self.live.clone()
     }
 
     /// Take over as soon as the lock is free, then return only when
@@ -113,6 +113,10 @@ impl Ownership {
         let Some(standby) = &self.standby else {
             return Ok(());
         };
+        // Leave ownership to a frontend that stays.
+        if self.live.draining() {
+            return Ok(());
+        }
         let deadline = Duration::from_secs(20);
         let mut slot = standby.client.lock().await;
         let Some(client) = slot.as_ref() else {
@@ -130,6 +134,7 @@ impl Ownership {
                 epoch,
                 deadline,
                 standby.fencing,
+                self.live.clone(),
             )));
         }
         Ok(())
@@ -190,16 +195,28 @@ impl Owner {
         let epoch = epoch.ok_or_else(|| {
             anyhow::anyhow!("Warehouse journals already owned by another frontend")
         })?;
-        Ok(Arc::new(Self::new(client, epoch, deadline, fencing)))
+        Ok(Arc::new(Self::new(
+            client,
+            epoch,
+            deadline,
+            fencing,
+            Default::default(),
+        )))
     }
 
-    fn new(client: Client, epoch: i64, deadline: Duration, fencing: bool) -> Self {
+    fn new(
+        client: Client,
+        epoch: i64,
+        deadline: Duration,
+        fencing: bool,
+        live: Arc<LiveWrites>,
+    ) -> Self {
         Self {
             client: tokio::sync::Mutex::new(Some(client)),
             epoch,
             deadline,
             fencing,
-            live: Default::default(),
+            live,
         }
     }
 
@@ -317,11 +334,6 @@ impl Owner {
                 Err(unavailable(error))
             }
         }
-    }
-
-    /// Stop admitting writes; wait up to `limit` for the running ones.
-    pub(crate) async fn drain(&self, limit: Duration) -> bool {
-        self.live.drain(limit).await
     }
 
     /// End serving on lost ownership even when no write arrives. This probe
@@ -643,11 +655,6 @@ impl PgJournal {
                 None => Ok(()),
             },
         }
-    }
-
-    /// Refuse new writes once shutdown has begun.
-    pub(crate) fn admitting(&self) -> Result<(), Status> {
-        self.owner.live.admitting()
     }
 
     /// The operation for `request`, after any live write of it here ends.

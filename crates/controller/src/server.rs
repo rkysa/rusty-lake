@@ -739,6 +739,7 @@ impl FrontendServer {
                 tls,
             )));
         }
+        frontend.service.live_writes = journal_ownership.as_ref().map(|o| o.live_writes());
         frontend.journal_ownership = journal_ownership;
         frontend.service.scoped_inspect_write_operations = config.inspect_write_operations;
         frontend.service.scoped_recover_write_operations = config.recover_write_operations;
@@ -865,9 +866,10 @@ impl FrontendServer {
     /// longer prove ownership stops the listener and returns an error. A
     /// standby takes over when the lock is free.
     ///
-    /// On shutdown the journal owner first stops admitting writes (they get a
-    /// retryable UNAVAILABLE) and waits, at most the execution timeout plus
-    /// [`WRITE_DRAIN_MARGIN`], for running writes to record their outcome.
+    /// On shutdown a frontend with PostgreSQL journals, owner or standby, first
+    /// refuses new writes (they get a retryable UNAVAILABLE) and waits, at most
+    /// the execution timeout plus [`WRITE_DRAIN_MARGIN`], for every write it
+    /// accepted: still being prepared, running, or forwarded to the owner.
     /// Then it stops serving, waiting at most [`CONNECTION_DRAIN`] for open
     /// requests, and returns, which releases journal ownership. Allow
     /// `execution timeout + 30 s` for termination.
@@ -876,12 +878,12 @@ impl FrontendServer {
             Some((listener.accept().await.map(|(socket, _)| socket), listener))
         });
         let drain_limit = self.service.app.execution_timeout + WRITE_DRAIN_MARGIN;
-        let ownership = self.journal_ownership.clone();
+        let writes = self.service.live_writes.clone();
         let (drained, stopping) = tokio::sync::oneshot::channel();
         let graceful = async move {
             shutdown.await;
-            if let Some(ownership) = &ownership {
-                if !ownership.drain(drain_limit).await {
+            if let Some(writes) = &writes {
+                if !writes.drain(drain_limit).await {
                     eprintln!("Shutdown: running writes did not finish; the next journal owner settles them");
                 }
             }

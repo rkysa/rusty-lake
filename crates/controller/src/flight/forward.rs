@@ -52,18 +52,14 @@ impl Forwarding {
             .map_err(|_| Status::unavailable("Write owner unreachable"))
     }
 
-    /// Wait briefly for an owner during takeover.
-    async fn owner_address(&self) -> Result<String, Status> {
+    /// Wait briefly for an owner during takeover. `None` means that this
+    /// frontend is the owner now.
+    async fn owner_address(&self) -> Result<Option<String>, Status> {
         let deadline = tokio::time::Instant::now() + OWNER_WAIT;
         loop {
             match self.ownership.writer().await? {
-                Writer::Remote(address) => return Ok(address),
-                // Sessions rebind their journal on the next request.
-                Writer::Local => {
-                    return Err(Status::unavailable(
-                        "This frontend just took over writes; retry the request",
-                    ))
-                }
+                Writer::Remote(address) => return Ok(Some(address)),
+                Writer::Local => return Ok(None),
                 Writer::Vacant if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(RETRY_INTERVAL).await
                 }
@@ -139,12 +135,25 @@ impl SqlService {
         Err(not_owner_status())
     }
 
+    /// The same session once this frontend has taken over. It is now bound to
+    /// the journal, with current grants, and can run the write here.
+    pub(super) async fn after_takeover(&self, caller: &Caller) -> Result<Caller, Status> {
+        let caller = self.recheck_caller(caller).await?;
+        if self.forwards(&caller) {
+            return Err(nothing_ran(
+                "This frontend just took over writes; retry the request",
+            ));
+        }
+        Ok(caller)
+    }
+
     /// Run a SQL update on the journal owner. Retries only when nothing ran.
+    /// Returns `None`, with nothing run, once this frontend has taken over.
     pub(super) async fn forward_update(
         &self,
         sql: &str,
         metadata: &MetadataMap,
-    ) -> Result<i64, Status> {
+    ) -> Result<Option<i64>, Status> {
         Self::reject_forwarded(metadata)?;
         let forwarding = self.forwarding.as_ref().expect("forwarding");
         let deadline = tokio::time::Instant::now() + OWNER_WAIT;
@@ -157,7 +166,9 @@ impl SqlService {
             ..Default::default()
         };
         loop {
-            let address = forwarding.owner_address().await?;
+            let Some(address) = forwarding.owner_address().await? else {
+                return Ok(None);
+            };
             let result = match forwarding.connect(&address).await {
                 Ok(channel) => {
                     let frames = futures::stream::iter([frame.clone()]);
@@ -174,9 +185,19 @@ impl SqlService {
                         "Write owner unavailable; retry the request",
                     ))
                 }
-                result => return result,
+                result => return result.map(Some),
             }
         }
+    }
+
+    /// Where to send an upload, or `None` once this frontend has taken over.
+    pub(super) async fn ingest_owner(
+        &self,
+        metadata: &MetadataMap,
+    ) -> Result<Option<String>, Status> {
+        Self::reject_forwarded(metadata)?;
+        let forwarding = self.forwarding.as_ref().expect("forwarding");
+        forwarding.owner_address().await
     }
 
     /// Stream an ingest upload, including its descriptor frame, to the owner.
@@ -184,14 +205,12 @@ impl SqlService {
     /// truncated upload end normally. The upload cannot be replayed.
     pub(super) async fn forward_ingest(
         &self,
+        address: &str,
         metadata: &MetadataMap,
         stream: impl Stream<Item = Result<FlightData, Status>> + Send + 'static,
     ) -> Result<i64, Status> {
-        Self::reject_forwarded(metadata)?;
         let forwarding = self.forwarding.as_ref().expect("forwarding");
-        let channel = forwarding
-            .connect(&forwarding.owner_address().await?)
-            .await?;
+        let channel = forwarding.connect(address).await?;
         let (failed, failure) = tokio::sync::oneshot::channel();
         let frames = futures::stream::unfold(
             (Box::pin(stream), Some(failed)),

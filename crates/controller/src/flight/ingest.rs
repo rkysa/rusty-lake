@@ -20,13 +20,18 @@ impl SqlService {
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
         let request_id = client_request_id(request.metadata())?;
-        let caller = crate::auth::Caller::of(&request);
+        let mut caller = crate::auth::Caller::of(&request);
         if self.namespace_preview {
             self.stamp(&caller)?;
         }
         if self.app.is_scoped() && self.app.max_upload_bytes > 0 && self.forwards(&caller) {
             let metadata = request.metadata().clone();
-            return self.forward_ingest(&metadata, request.into_inner()).await;
+            if let Some(owner) = self.ingest_owner(&metadata).await? {
+                return self
+                    .forward_ingest(&owner, &metadata, request.into_inner())
+                    .await;
+            }
+            caller = self.after_takeover(&caller).await?;
         }
         self.ingest_stream(command, request_id, caller, request.into_inner())
             .await

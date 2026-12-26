@@ -15,13 +15,6 @@ impl From<Journal> for Control {
     }
 }
 impl Control {
-    /// Refuse new writes early while this journal owner shuts down.
-    pub(crate) fn admitting(&self) -> Result<(), Status> {
-        match self {
-            Self::ScopedPostgres(p) => p.admitting(),
-            _ => Ok(()),
-        }
-    }
     pub(crate) async fn operations(&self) -> Result<Vec<Operation>, Status> {
         match self {
             Self::Local(j) => j.operations(),

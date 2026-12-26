@@ -425,7 +425,7 @@ async fn owner_settles_writes_whose_writer_is_gone() -> anyhow::Result<()> {
     finish.await??;
 
     // Shutdown refuses new writes before recording anything.
-    assert!(owner.drain(Duration::from_secs(1)).await);
+    assert!(owner.live.drain(Duration::from_secs(1)).await);
     let (_, intent) = prepared(&publisher, sql).await;
     let refused = journal
         .begin_request(
