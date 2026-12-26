@@ -174,7 +174,8 @@ async fn check() -> Result<()> {
     gate.held().await?;
     let id = || Uuid::new_v4().to_string();
     accepted.push(insert_through(client(0, &id()).await?, 45));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Nothing outside the owner shows a queued write; give it ample time.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let _ = stops[0].take().context("stop")?.send(());
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut late = client(0, &id()).await?;
