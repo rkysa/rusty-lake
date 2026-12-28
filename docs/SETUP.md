@@ -5,7 +5,7 @@ Choose [Docker Compose](DOCKER.md) for a single-host quickstart or a protected T
 Install Rust 1.98 or newer, a native compiler/linker, and `protoc` with the standard Protobuf `.proto` files. On Debian or Ubuntu, install `build-essential`, `protobuf-compiler`, and `libprotobuf-dev`. Check `rustc --version` and `protoc --version` before building:
 
 ```sh
-git clone https://github.com/bejorock/rusty-lake.git
+git clone https://github.com/rkysa/rusty-lake.git
 cd rusty-lake
 cargo build --locked --workspace
 ```

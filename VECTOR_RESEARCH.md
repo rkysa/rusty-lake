@@ -109,7 +109,7 @@ Implementation order: **typed vectors + exact search → guarded manual ANN life
 
 ## Evidence: pinned source and primary docs
 
-Pinned registry source inspected under `/home/ranalubis/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`:
+Pinned registry source inspected under `$CARGO_HOME/registry/src/index.crates.io-1949cf8c6b5b557f/` (`CARGO_HOME` defaults to `~/.cargo`):
 
 - `lance-14.0.3/src/dataset/scanner.rs:1669` prefilter false; `:2106` filter_expr; `:2324–2444` nearest validation and query setup; `:2470` nprobes; `:2595` refine; `:2603` distance_metric; `:2637` use_index. [Versioned source](https://docs.rs/lance/14.0.3/src/lance/dataset/scanner.rs.html).
 - `lance-14.0.3/src/index/vector.rs:295,326,353`: IVF_FLAT/PQ/RQ constructors. `lance-14.0.3/src/index/create.rs:130,171,177`: fragment-scoped build, transaction properties, uncommitted build.

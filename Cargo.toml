@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.1"
-repository = "https://github.com/bejorock/rusty-lake"
+repository = "https://github.com/rkysa/rusty-lake"
 edition = "2021"
 license = "MIT"
 rust-version = "1.98"

@@ -8,7 +8,7 @@ During development, use a path dependency on `crates/controller`. For a reproduc
 
 ```toml
 [dependencies]
-controller = { git = "https://github.com/bejorock/rusty-lake.git", rev = "<repository-commit>" }
+controller = { git = "https://github.com/rkysa/rusty-lake.git", rev = "<repository-commit>" }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 

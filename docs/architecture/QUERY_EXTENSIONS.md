@@ -19,7 +19,7 @@ Use [`controller`](../../crates/controller/) for the Flight SQL server and [`que
 
 ## Wire an extension into a host application
 
-1. Follow [Embedding the server](EMBEDDING_FRONTEND.md) for the `controller` dependency and Cargo build profile. Add `query-runtime` at the same revision, for example `query-runtime = { git = "https://github.com/bejorock/rusty-lake.git", rev = "<repository-commit>" }`. Use the public DataFusion traits for your implementation; check the workspace manifest for the pinned version.
+1. Follow [Embedding the server](EMBEDDING_FRONTEND.md) for the `controller` dependency and Cargo build profile. Add `query-runtime` at the same revision, for example `query-runtime = { git = "https://github.com/rkysa/rusty-lake.git", rev = "<repository-commit>" }`. Use the public DataFusion traits for your implementation; check the workspace manifest for the pinned version.
 2. Build one `ExecutionExtensions` bundle in a shared function used by all three roles. For example, if `my_scalar_udf()` returns a DataFusion `ScalarUDF`, register it with `ExecutionExtensions::new().with_scalar_udf(my_scalar_udf())?`.
 3. In the server process, attach it to `QueryExtensions::new().with_execution(execution)`, add any catalog or table-function factories, and call `FrontendServer::start_with_extensions(config, queries).await?`. Serve the returned server as in the embedding guide.
 4. Start the other processes with `query_runtime::start_scheduler(config, execution)` and `query_runtime::start_executor(config, execution)`. Use the same registrations and versions on every process. The existing Lance planning rules, built-in functions, and Ballista shuffle codec stay in place.
