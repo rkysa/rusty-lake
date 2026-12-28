@@ -56,7 +56,7 @@ git -C "$PRIMARY" merge --ff-only origin/main
 
 ## Development environment
 
-- Worktrees only get tracked files. Workers use the primary checkout's `.env` and `.pi` through the symlinks the lead creates; never commit them. The local write journal (`.erica-state`) is not shared: a worker that runs a `server` without a PostgreSQL control database passes a fresh `--state-dir` under the system temp directory and deletes it afterwards.
+- Worktrees only get tracked files. Workers use the primary checkout's `.env` and `.pi` through the symlinks the lead creates; never commit them. The local write journal (`.erica-state`) is not shared: a worker that runs a `server` without a PostgreSQL control database passes a fresh `--state-dir` and a fresh `--catalog-root` under the system temp directory (never a catalog that `.env` or `LANCE_CATALOG_ROOT` points at), keeps that pair together across restarts and deletes both afterwards.
 - Live local services (the `scheduler`, `executor` and `server` binaries, or `compose.yaml`) are shared. Only one worker runs them at a time, when the lead gives it the turn, or on separate ports the lead assigns through the CLI bind and port flags (`--bind-port`, `--bind-grpc-port`, `--flight-bind`, `--scheduler-port`); the default ports may already be taken on a shared machine.
 - Ask before modifying files outside the primary checkout, herdr's worktree folder for this repository and the system temp directory.
 
