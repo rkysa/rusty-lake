@@ -1,8 +1,8 @@
-/target/
-/.erica-state/
+/target
+/.erica-state
 /.recovery-verification/
 /.pi-workflow/
-/.pi/
+/.pi
 /.mcp.json
 /.history
 /logs/
