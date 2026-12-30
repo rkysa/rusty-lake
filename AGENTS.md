@@ -7,7 +7,7 @@ These roles apply only when herdr is available (`herdr status server` reports `r
 Your checkout decides your role, and this rule overrides any memory that suggests otherwise. The **primary checkout** is `$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")`, which resolves the same from the primary checkout and from any worktree. The agent in the primary checkout (where `git rev-parse --git-dir` equals `git rev-parse --git-common-dir`) is the **lead**. An agent in a linked worktree is a **worker**.
 
 - **Lead.** The user (the human who reviews and merges PRs) talks to the lead. The lead does not change repository files itself; it may read, investigate, answer questions and inspect local services. It always uses the herdr TUI CLI (`herdr ...`), even inside herdr desktop; desktop (`hc`, `herdr-app`) has no worktree command, so don't use it for this workflow. For each change it follows the [lead procedure](#lead-procedure):
-  1. Creates a herdr worktree in herdr's default location. Never pass `--path` or use other worktree tools. Links the primary checkout's git-ignored local config into it when present: `.env` (PostgreSQL and embedding settings) and `.pi` (project pi config and subagent profiles). Unsets the branch's upstream so a bare `git push` cannot target `main`.
+  1. Creates a herdr worktree in herdr's default location. Never pass `--path` or use other worktree tools. Links the primary checkout's git-ignored local config into it when present: `dopbase.json` (which Dopbase environment holds the PostgreSQL and embedding settings), or `.env` on a machine without Dopbase, and `.pi` (project pi config and subagent profiles). Unsets the branch's upstream so a bare `git push` cannot target `main`.
   2. Exports `CARGO_TARGET_DIR` as the shared target (see [Builds and verification](#builds-and-verification)) in the worker's pane, then starts a worker agent there and gives it a task file stating its role, branch, task and delivery.
   3. Relays the user's PR feedback to that worker and schedules Cargo builds and turns on local services. Before reporting a PR link to the user, it reviews the diff itself and lists the worker's judgment calls.
   4. When the user says the PR is merged, stops the worker, removes the worktree, deletes the local branch and fast-forwards `main`.
@@ -24,7 +24,8 @@ Start a task. Read `WT` (`.result.worktree.path`), `PANE` (`.result.root_pane.pa
 PRIMARY="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"
 git -C "$PRIMARY" fetch origin
 herdr worktree create --cwd "$PRIMARY" --branch <branch> --base origin/main --label <label> --no-focus
-for f in .env .pi; do [ -e "$PRIMARY/$f" ] && ln -s "$PRIMARY/$f" "$WT/$f"; done
+SETTINGS=dopbase.json; [ -e "$PRIMARY/$SETTINGS" ] || SETTINGS=.env
+for f in "$SETTINGS" .pi; do [ -e "$PRIMARY/$f" ] && ln -s "$PRIMARY/$f" "$WT/$f"; done
 git -C "$WT" branch --unset-upstream
 herdr pane run "$PANE" "export CARGO_TARGET_DIR=$(printf %q "$PRIMARY/target")"
 herdr agent start <name> --kind pi --pane "$PANE" --timeout 90000
@@ -56,7 +57,11 @@ git -C "$PRIMARY" merge --ff-only origin/main
 
 ## Development environment
 
-- Worktrees only get tracked files. Workers use the primary checkout's `.env` and `.pi` through the symlinks the lead creates; never commit them. The local write journal (`.erica-state`) is not shared: a worker that runs a `server` without a PostgreSQL control database passes a fresh `--state-dir` and a fresh `--catalog-root` under the system temp directory (never a catalog that `.env` or `LANCE_CATALOG_ROOT` points at), keeps that pair together across restarts and deletes both afterwards.
+- Worktrees only get tracked files. Workers use the primary checkout's `dopbase.json` (or `.env`) and `.pi` through the symlinks the lead creates; never commit them. The local write journal (`.erica-state`) is not shared: a worker that runs a `server` without a PostgreSQL control database passes a fresh `--state-dir` and a fresh `--catalog-root` under the system temp directory (never a catalog that Dopbase, `.env` or `LANCE_CATALOG_ROOT` points at), keeps that pair together across restarts and deletes both afterwards. Start such a server, and any test that runs one with `--state-dir`, without `dopbase run` and with no `.env` in the working directory or its ancestors: either can set `ERICA_CONTROL_DATABASE`, which overrides the local journal.
+- PostgreSQL, embedding and provider settings come from [Dopbase](https://github.com/dophq/dopbase). `dopbase.json` names only the server, project and environment. Set up each machine once, in the primary checkout: `dopbase connect <server URL>`, `dopbase login`, then `dopbase init <project>/<environment>`. Without Dopbase, put the same variables in a private `.env` and run the commands below without the `dopbase run` prefix. Never print the values.
+- Prefix any command that needs these settings with `dopbase run --`, including the Python tests that read them: `dopbase run -- <command>`. Stored values replace exported ones unless you pass `--preserve-env <KEY>`.
+- A shared `server` always needs `dopbase run` (or `.env`). Without either, `ERICA_CONTROL_DATABASE` is unset and the server silently uses the local journal instead of the PostgreSQL control database.
+- Give each process only the settings it [needs](docs/CONFIGURATION.md#process-settings). Start the `scheduler` without `dopbase run`. Start an `executor` without it too, unless it runs `embed`; then use `dopbase run --only <KEY,...> --` with `OPENAI_API_KEY`, the `EMBEDDING_*` settings and the cache connection (`PG_*`, plus `ERICA_CONTROL_DATABASE` when `EMBEDDING_CACHE_DATABASE` is not stored).
 - Live local services (the `scheduler`, `executor` and `server` binaries, or `compose.yaml`) are shared. Only one worker runs them at a time, when the lead gives it the turn, or on separate ports the lead assigns through the CLI bind and port flags (`--bind-port`, `--bind-grpc-port`, `--flight-bind`, `--scheduler-port`); the default ports may already be taken on a shared machine.
 - Ask before modifying files outside the primary checkout, herdr's worktree folder for this repository and the system temp directory.
 
