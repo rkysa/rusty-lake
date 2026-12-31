@@ -11,7 +11,7 @@ Start with [Setup](SETUP.md) to run the binaries directly, or [Docker Compose](D
 | `executor` | Scheduler, peers' advertised services, warehouse storage, writable local scratch; embedding cache and provider if used | Control database credentials unless reused for the embedding cache; TLS server private key |
 | `client-cli` or Flight SQL application | Flight SQL server, and a trusted CA and login when configured | Direct access to the scheduler, warehouse storage, or PostgreSQL |
 
-The server loads the nearest `.env` from its working directory or an ancestor, without overriding exported variables. The embedding runtime separately loads its configuration. **Export S3 variables for both the server and each worker**; do not rely on the embedding runtime to load storage settings. `PG_*` names below are rusty-lake's settings, not the standard `PGHOST`/`PGUSER` names used by `psql`.
+The server loads the nearest `.env` from its working directory or an ancestor, without overriding exported variables. The embedding runtime separately loads its configuration. Instead of a `.env`, you can inject the same variables with a secrets runner such as `dopbase run -- <command>`; injected variables take precedence, and a `.env` that is still present fills in only the missing ones. **Export S3 variables for both the server and each worker**; do not rely on the embedding runtime to load storage settings. `PG_*` names below are rusty-lake's settings, not the standard `PGHOST`/`PGUSER` names used by `psql`.
 
 ### Flight SQL server
 
